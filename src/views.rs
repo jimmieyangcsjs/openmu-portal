@@ -1,0 +1,2086 @@
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use std::fmt::Write as _;
+
+use crate::db::{
+    AdminStats, AnnouncementRow, AuditLogRow, CodeFilter, DailyPoint, EffectiveSettings,
+    RedeemCodeRow, RedeemLogRow,
+};
+use crate::i18n::*;
+use crate::icons;
+use crate::openmu::*;
+
+pub fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#x27;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub fn captcha_data_uri(svg: &str) -> String {
+    format!("data:image/svg+xml;base64,{}", STANDARD.encode(svg.as_bytes()))
+}
+
+pub struct LayoutCtx<'a> {
+    pub settings: &'a EffectiveSettings,
+    pub active: &'a str,
+    pub player_login: Option<&'a str>,
+    pub player_csrf: Option<&'a str>,
+    pub title: &'a str,
+}
+
+fn confirm_dialog_html() -> &'static str {
+    r#"<dialog id="confirm-dialog" closedby="any" aria-labelledby="confirm-title">
+  <h1 id="confirm-title">请确认操作</h1>
+  <p id="confirm-body">确认继续执行此操作吗？</p>
+  <form method="dialog" class="dialog-actions">
+    <button type="submit" value="cancel" class="btn" autofocus>取消</button>
+    <button type="submit" value="confirm" id="confirm-ok-btn" class="btn btn-danger">确认执行</button>
+  </form>
+</dialog>"#
+}
+
+fn aria_current(active: &str, key: &str) -> &'static str {
+    if active == key { r#" aria-current="page""# } else { "" }
+}
+
+pub fn layout(ctx: &LayoutCtx<'_>, body: &str) -> String {
+    let site = esc(&ctx.settings.site_title);
+    let page_title = esc(ctx.title);
+    let auth_items = if let Some(login) = ctx.player_login {
+        let csrf = esc(ctx.player_csrf.unwrap_or(""));
+        format!(
+            r#"<li><a href="/account"{}>{}<span>{}</span></a></li>
+<li><form method="post" action="/logout" style="margin:0"><input type="hidden" name="csrf" value="{csrf}"><button type="submit" class="nav-btn">{}<span>退出</span></button></form></li>"#,
+            aria_current(ctx.active, "account"),
+            icons::user(15),
+            esc(login),
+            icons::logout(15)
+        )
+    } else {
+        let reg = if ctx.settings.allow_registration {
+            format!(
+                r#"<li><a href="/register" class="nav-cta"{}>{}<span>注册账号</span></a></li>"#,
+                aria_current(ctx.active, "register"),
+                icons::plus(15)
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            r#"<li><a href="/login"{}>{}<span>登录</span></a></li>{reg}"#,
+            aria_current(ctx.active, "login"),
+            icons::user(15)
+        )
+    };
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{page_title} - {site}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="portal-body">
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/"><span class="brand-crest">MU</span><span>{site}</span></a>
+      <nav aria-label="主导航">
+        <button class="menu-button" type="button" popovertarget="site-menu" popovertargetaction="toggle" aria-controls="site-menu">
+          {}<span>菜单</span>
+        </button>
+        <ul id="site-menu" class="site-menu" popover="auto">
+          <li><a href="/"{}>{}<span>首页</span></a></li>
+          <li><a href="/ranking"{}>{}<span>排行榜</span></a></li>
+          <li><a href="/events"{}>{}<span>活动预告</span></a></li>
+          <li><a href="/redeem"{}>{}<span>兑换码</span></a></li>
+          {auth_items}
+        </ul>
+      </nav>
+    </div>
+  </header>
+  <main class="container portal-main">
+    {body}
+  </main>
+  <footer class="site-footer">
+    <div class="container">
+      {site} · {} · 连接：<span class="mono">{}:{}</span> · <a href="/admin">管理后台</a>
+    </div>
+  </footer>
+  {}
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>"#,
+        icons::menu(16),
+        aria_current(ctx.active, "home"),
+        icons::home(15),
+        aria_current(ctx.active, "ranking"),
+        icons::trophy(15),
+        aria_current(ctx.active, "events"),
+        icons::calendar(15),
+        aria_current(ctx.active, "redeem"),
+        icons::ticket(15),
+        esc(&ctx.settings.client_version),
+        esc(&ctx.settings.game_domain),
+        ctx.settings.game_port,
+        confirm_dialog_html()
+    )
+}
+
+pub struct AdminCtx<'a> {
+    pub settings: &'a EffectiveSettings,
+    pub active: &'a str,
+    pub title: &'a str,
+    pub csrf: &'a str,
+    pub uncertain_count: i64,
+    pub has_cashshop_key: bool,
+    pub has_operator_key: bool,
+}
+
+pub fn admin_layout(ctx: &AdminCtx<'_>, body: &str) -> String {
+    let site = esc(&ctx.settings.site_title);
+    let page_title = esc(ctx.title);
+    let badge_pending = if ctx.uncertain_count > 0 {
+        format!(r#"<span class="badge badge-amber" style="margin-inline-start:auto">{}</span>"#, ctx.uncertain_count)
+    } else {
+        String::new()
+    };
+
+    format!(
+        r#"<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{page_title} - {site} 后台</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="admin-shell">
+  <div class="admin-layout">
+    <aside id="admin-sidebar" class="admin-sidebar" aria-label="后台导航">
+      <a class="brand" href="/admin"><span class="brand-crest">MU</span><span>运营控制台</span></a>
+      <nav class="admin-nav">
+        <div class="admin-nav-section">概览</div>
+        <a href="/admin"{}>{}<span>数据总览</span></a>
+        <div class="admin-nav-section">资产与兑换</div>
+        <a href="/admin/codes"{}>{}<span>兑换码管理</span></a>
+        <a href="/admin/grants"{}>{}<span>资产发放与查询</span></a>
+        <a href="/admin/logs"{}>{}<span>核销与发放日志</span>{badge_pending}</a>
+        <div class="admin-nav-section">玩家与运营</div>
+        <a href="/admin/players"{}>{}<span>玩家与实时运维</span></a>
+        <a href="/admin/announcements"{}>{}<span>公告与站点设置</span></a>
+        <a href="/admin/audit"{}>{}<span>操作审计日志</span></a>
+      </nav>
+      <div class="admin-sidebar-foot">
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <span class="badge badge-green">WebManager</span>
+          {}
+          {}
+        </div>
+        <a class="btn btn-sm" href="/" target="_blank" rel="noopener">{}<span>打开玩家前台</span></a>
+        <form method="post" action="/admin/logout" style="margin:0">
+          <input type="hidden" name="csrf" value="{}">
+          <button type="submit" class="btn btn-sm btn-danger btn-block">{}<span>退出后台</span></button>
+        </form>
+      </div>
+    </aside>
+    <div class="admin-content">
+      <header class="admin-topbar">
+        <div class="inline-form">
+          <button type="button" class="btn btn-sm admin-mobile-toggle" onclick="toggleAdminSidebar()" aria-label="切换导航菜单">{}</button>
+          <strong style="font-size:0.96rem">{page_title}</strong>
+        </div>
+        <div class="inline-form">
+          <span class="mono" style="color:var(--muted);font-size:0.8rem">{}:{}</span>
+          <a class="btn btn-sm" href="/admin/codes">{}<span>生成兑换码</span></a>
+        </div>
+      </header>
+      <main class="admin-main">
+        {body}
+      </main>
+    </div>
+  </div>
+  {}
+  <div id="toast-region" class="toast-region" aria-live="polite"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>"#,
+        aria_current(ctx.active, "overview"),
+        icons::dashboard(16),
+        aria_current(ctx.active, "codes"),
+        icons::ticket(16),
+        aria_current(ctx.active, "grants"),
+        icons::coins(16),
+        aria_current(ctx.active, "logs"),
+        icons::scroll(16),
+        aria_current(ctx.active, "players"),
+        icons::users(16),
+        aria_current(ctx.active, "announcements"),
+        icons::megaphone(16),
+        aria_current(ctx.active, "audit"),
+        icons::history(16),
+        if ctx.has_cashshop_key {
+            r#"<span class="badge badge-blue">CashShop</span>"#
+        } else {
+            r#"<span class="badge badge-gray">无余额密钥</span>"#
+        },
+        if ctx.has_operator_key {
+            r#"<span class="badge badge-purple">Operator</span>"#
+        } else {
+            r#"<span class="badge badge-gray">无运维密钥</span>"#
+        },
+        icons::external(14),
+        esc(ctx.csrf),
+        icons::logout(14),
+        icons::menu(16),
+        esc(&ctx.settings.game_domain),
+        ctx.settings.game_port,
+        icons::plus(14),
+        confirm_dialog_html()
+    )
+}
+
+fn render_alert(ok: Option<&str>, err: Option<&str>) -> String {
+    let mut s = String::new();
+    if let Some(m) = ok {
+        let _ = write!(s, r#"<div class="alert alert-ok" role="status">{}<span>{}</span></div>"#, icons::check_circle(18), esc(m));
+    }
+    if let Some(m) = err {
+        let _ = write!(s, r#"<div class="alert alert-err" role="alert">{}<span>{}</span></div>"#, icons::alert_circle(18), esc(m));
+    }
+    s
+}
+
+fn ann_category_badge(cat: &str) -> &'static str {
+    match cat {
+        "event" => r#"<span class="badge badge-amber">活动</span>"#,
+        "maintenance" => r#"<span class="badge badge-red">维护</span>"#,
+        "update" => r#"<span class="badge badge-blue">更新</span>"#,
+        _ => r#"<span class="badge badge-gold">公告</span>"#,
+    }
+}
+
+pub fn home_page(
+    ctx: &LayoutCtx<'_>,
+    status: Result<&ServerStatus, &str>,
+    events: Result<&[ServerEvents], &str>,
+    announcements: &[AnnouncementRow],
+) -> String {
+    let mut body = String::new();
+
+    if let Some(ref banner) = ctx.settings.banner_notice {
+        let _ = write!(
+            body,
+            r#"<div class="alert alert-info">{}<span>{}</span></div>"#,
+            icons::megaphone(18),
+            esc(banner)
+        );
+    }
+
+    let online_num = match status {
+        Ok(s) => format_number(s.players),
+        Err(_) => "--".to_string(),
+    };
+
+    let mut actions = String::new();
+    if ctx.player_login.is_some() {
+        let _ = write!(actions, r#"<a class="btn btn-primary" href="/account">{}<span>进入个人中心</span></a>"#, icons::user(16));
+    } else if ctx.settings.allow_registration {
+        let _ = write!(actions, r#"<a class="btn btn-primary" href="/register">{}<span>立即注册账号</span></a>"#, icons::plus(16));
+        let _ = write!(actions, r#"<a class="btn" href="/login">{}<span>登录管理账号</span></a>"#, icons::user(16));
+    } else {
+        let _ = write!(actions, r#"<a class="btn btn-primary" href="/login">{}<span>登录管理账号</span></a>"#, icons::user(16));
+    }
+    if ctx.settings.allow_redeem {
+        let _ = write!(actions, r#"<a class="btn" href="/redeem">{}<span>兑换福利码</span></a>"#, icons::ticket(16));
+    }
+    if let Some(ref dl) = ctx.settings.client_download_url {
+        if dl.starts_with("http://") || dl.starts_with("https://") {
+            let _ = write!(
+                actions,
+                r#"<a class="btn" href="{}" target="_blank" rel="noopener">{}<span>下载客户端</span></a>"#,
+                esc(dl),
+                icons::download(16)
+            );
+        }
+    }
+
+    let _ = write!(
+        body,
+        r#"<section class="hero">
+  <div>
+    <div class="hero-kicker">{}<span>{}</span></div>
+    <h1>{}</h1>
+    <p>自助注册游戏账号、实时查看角色等级与装备、追踪全服排行与定时活动、使用兑换码领取商城积分，一站式管理您的冒险资产。</p>
+    <div class="hero-actions">{actions}</div>
+  </div>
+  <div class="hero-stat">
+    <div class="num">{online_num}</div>
+    <div class="label">当前在线玩家</div>
+    <div class="conn">
+      <div>地址：<code>{}</code></div>
+      <div>端口：<code>{}</code></div>
+    </div>
+  </div>
+</section>"#,
+        icons::shield(14),
+        esc(&ctx.settings.client_version),
+        esc(&ctx.settings.site_title),
+        esc(&ctx.settings.game_domain),
+        ctx.settings.game_port
+    );
+
+    // 公告栏（若有）
+    if !announcements.is_empty() {
+        body.push_str(&format!(
+            r#"<section class="card gold"><div class="card-head"><h2>{}<span>最新公告</span></h2></div><div class="ann-list">"#,
+            icons::megaphone(18)
+        ));
+        for a in announcements {
+            let pin_cls = if a.pinned == 1 { " pinned" } else { "" };
+            let pin_badge = if a.pinned == 1 {
+                format!(r#"<span class="badge badge-gold">{}<span>置顶</span></span>"#, icons::pin(12))
+            } else {
+                String::new()
+            };
+            let _ = write!(
+                body,
+                r#"<article class="ann-item{pin_cls}">
+  <div class="ann-meta">{pin_badge}{}<span class="mono">{}</span></div>
+  <div class="ann-title">{}</div>
+  <p class="ann-content">{}</p>
+</article>"#,
+                ann_category_badge(&a.category),
+                esc(&format_utc_to_beijing(&a.created_at)),
+                esc(&a.title),
+                esc(&a.content)
+            );
+        }
+        body.push_str("</div></section>");
+    }
+
+    // 游戏线路状态
+    body.push_str(&format!(
+        r#"<section class="card"><div class="card-head"><h2>{}<span>游戏服务器状态</span></h2><a href="/ranking" class="btn btn-sm">{}<span>查看排行榜</span></a></div>"#,
+        icons::server(18),
+        icons::trophy(14)
+    ));
+    match status {
+        Ok(st) if !st.servers.is_empty() => {
+            body.push_str(r#"<div class="grid grid-3">"#);
+            for gs in &st.servers {
+                let pct = if gs.maximum_players > 0 {
+                    ((gs.players * 100) / gs.maximum_players).clamp(0, 100)
+                } else {
+                    0
+                };
+                let badge = if gs.is_online {
+                    r#"<span class="badge badge-green">运行中</span>"#
+                } else {
+                    r#"<span class="badge badge-red">维护中</span>"#
+                };
+                let _ = write!(
+                    body,
+                    r#"<div class="stat-card">
+  <div class="label"><strong>{}</strong>{badge}</div>
+  <div class="sub">在线人数：<span class="mono">{} / {}</span></div>
+  <div class="bar"><span style="width:{pct}%"></span></div>
+</div>"#,
+                    esc(&gs.name),
+                    gs.players,
+                    gs.maximum_players
+                );
+            }
+            body.push_str("</div>");
+        }
+        Ok(_) => body.push_str(r#"<div class="empty">当前暂无已配置的游戏线路。</div>"#),
+        Err(e) => {
+            let _ = write!(body, r#"<div class="alert alert-err">{}<span>{}</span></div>"#, icons::alert_circle(16), esc(e));
+        }
+    }
+    body.push_str("</section>");
+
+    // 即将开启的活动
+    body.push_str(&format!(
+        r#"<section class="card"><div class="card-head"><h2>{}<span>即将开启的活动</span></h2><a href="/events" class="btn btn-sm">{}<span>全部活动</span></a></div>"#,
+        icons::calendar(18),
+        icons::calendar(14)
+    ));
+    match events {
+        Ok(servers) => {
+            let mut flat: Vec<(&str, &ScheduledEvent)> = Vec::new();
+            for sv in servers {
+                for ev in &sv.events {
+                    flat.push((&sv.server_name, ev));
+                }
+            }
+            flat.sort_by(|a, b| a.1.next_start_utc.cmp(&b.1.next_start_utc));
+            if flat.is_empty() {
+                body.push_str(r#"<div class="empty">暂无近期定时活动信息。</div>"#);
+            } else {
+                body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="home-events-cap" class="table-wrapper"><table><caption id="home-events-cap">近期即将开启的定时活动（北京时间 UTC+8）</caption><thead><tr><th>活动名称</th><th>所在线路</th><th>开启时间</th><th>倒计时</th></tr></thead><tbody>"#);
+                for (sname, ev) in flat.into_iter().take(6) {
+                    let _ = write!(
+                        body,
+                        r#"<tr><th>{}</th><td data-label="所在线路">{}</td><td data-label="开启时间" class="mono">{}</td><td data-label="倒计时"><span class="badge badge-amber">{}</span></td></tr>"#,
+                        esc(&event_name_zh(&ev.name)),
+                        esc(sname),
+                        esc(&format_utc_to_beijing(&ev.next_start_utc)),
+                        esc(&format_countdown(&ev.next_start_utc))
+                    );
+                }
+                body.push_str("</tbody></table></div>");
+            }
+        }
+        Err(e) => {
+            let _ = write!(body, r#"<div class="alert alert-err">{}<span>{}</span></div>"#, icons::alert_circle(16), esc(e));
+        }
+    }
+    body.push_str("</section>");
+
+    layout(ctx, &body)
+}
+
+pub fn register_page(
+    ctx: &LayoutCtx<'_>,
+    captcha_id: &str,
+    captcha_svg: &str,
+    ok: Option<&str>,
+    err: Option<&str>,
+    prev_login: &str,
+    prev_email: &str,
+) -> String {
+    let alert = render_alert(ok, err);
+    let body = if !ctx.settings.allow_registration {
+        format!(
+            r#"<div class="card form-narrow"><h2>{}<span>注册已暂停</span></h2><div class="alert alert-info">{}<span>{}</span></div><a class="btn btn-primary btn-block" href="/login">返回登录</a></div>"#,
+            icons::shield(18),
+            icons::info(16),
+            esc(&ctx.settings.register_closed_message)
+        )
+    } else {
+        let uri = captcha_data_uri(captcha_svg);
+        format!(
+            r#"<div class="card gold form-narrow">
+  <h2>{}<span>注册游戏账号</span></h2>
+  <p class="muted">注册成功后可立即使用该账号登录游戏客户端。</p>
+  {alert}
+  <form method="post" action="/register">
+    <div class="field">
+      <label for="login_name">游戏账号</label>
+      <span id="reg-login-hint" class="hint">3～10 位可见英文字符、数字或符号（不可含空格或中文）。</span>
+      <input type="text" id="login_name" name="login_name" value="{}" minlength="3" maxlength="10" pattern="[\x21-\x7E]{{3,10}}" required autocomplete="username" aria-describedby="reg-login-hint" data-error="reg-login-err" placeholder="例如：hero2026">
+      <div id="reg-login-err" class="error-msg">{}<span>请输入 3～10 位可见英文/数字/符号，且不含空格。</span></div>
+    </div>
+    <div class="field">
+      <label for="password">登录密码</label>
+      <span id="reg-pwd-hint" class="hint">3～20 位可见英文字符、数字或符号。</span>
+      <input type="password" id="password" name="password" minlength="3" maxlength="20" pattern="[\x20-\x7E]{{3,20}}" required autocomplete="new-password" aria-describedby="reg-pwd-hint" data-error="reg-pwd-err" placeholder="设置登录密码">
+      <div id="reg-pwd-err" class="error-msg">{}<span>请输入 3～20 位可见英文字符。</span></div>
+    </div>
+    <div class="field">
+      <label for="confirm_password">确认密码</label>
+      <input type="password" id="confirm_password" name="confirm_password" minlength="3" maxlength="20" required autocomplete="new-password" data-error="reg-pwd2-err" placeholder="再次输入登录密码">
+      <div id="reg-pwd2-err" class="error-msg">{}<span>请再次输入密码。</span></div>
+    </div>
+    <div class="field">
+      <label for="email">电子邮箱（可选）</label>
+      <span id="reg-mail-hint" class="hint">格式如 you@example.com，不需要可留空。</span>
+      <input type="email" id="email" name="email" value="{}" maxlength="120" autocomplete="email" aria-describedby="reg-mail-hint" data-error="reg-mail-err" placeholder="可选填写">
+      <div id="reg-mail-err" class="error-msg">{}<span>请输入有效的电子邮箱地址。</span></div>
+    </div>
+    <div class="field">
+      <label for="captcha_code">图形验证码</label>
+      <span id="reg-cap-hint" class="hint">点击右侧图片可刷新验证码。</span>
+      <input type="hidden" id="reg_captcha_id" name="captcha_id" value="{}">
+      <div class="captcha-row">
+        <input type="text" id="captcha_code" name="captcha_code" minlength="4" maxlength="4" required autocomplete="off" aria-describedby="reg-cap-hint" data-error="reg-cap-err" placeholder="4 位字符">
+        <img id="reg_captcha_img" class="captcha-img" src="{uri}" alt="点击刷新验证码" title="点击刷新验证码" onclick="refreshCaptcha('reg_captcha_img','reg_captcha_id')">
+      </div>
+      <div id="reg-cap-err" class="error-msg">{}<span>请输入 4 位图形验证码。</span></div>
+    </div>
+    <button type="submit" class="btn btn-primary btn-block">立即注册</button>
+  </form>
+  <p class="hint" style="text-align:center;margin-top:14px">已有账号？<a href="/login">点此登录</a></p>
+</div>"#,
+            icons::plus(18),
+            esc(prev_login),
+            icons::alert_circle(14),
+            icons::alert_circle(14),
+            icons::alert_circle(14),
+            esc(prev_email),
+            icons::alert_circle(14),
+            esc(captcha_id),
+            icons::alert_circle(14)
+        )
+    };
+    layout(ctx, &body)
+}
+
+pub fn login_page(
+    ctx: &LayoutCtx<'_>,
+    captcha_id: &str,
+    captcha_svg: &str,
+    ok: Option<&str>,
+    err: Option<&str>,
+    prev_login: &str,
+    next_url: &str,
+) -> String {
+    let alert = render_alert(ok, err);
+    let uri = captcha_data_uri(captcha_svg);
+    let body = format!(
+        r#"<div class="card gold form-narrow">
+  <h2>{}<span>登录玩家中心</span></h2>
+  <p class="muted">使用您的游戏账号登录，查看角色状态、修改密码或兑换奖励。</p>
+  {alert}
+  <form method="post" action="/login">
+    <input type="hidden" name="next" value="{}">
+    <div class="field">
+      <label for="login_name">游戏账号</label>
+      <input type="text" id="login_name" name="login_name" value="{}" maxlength="10" required autocomplete="username" data-error="login-user-err" placeholder="请输入游戏账号">
+      <div id="login-user-err" class="error-msg">{}<span>请输入游戏账号。</span></div>
+    </div>
+    <div class="field">
+      <label for="password">登录密码</label>
+      <input type="password" id="password" name="password" maxlength="20" required autocomplete="current-password" data-error="login-pwd-err" placeholder="请输入游戏密码">
+      <div id="login-pwd-err" class="error-msg">{}<span>请输入登录密码。</span></div>
+    </div>
+    <div class="field">
+      <label for="captcha_code">图形验证码</label>
+      <span id="login-cap-hint" class="hint">点击右侧图片可刷新。</span>
+      <input type="hidden" id="login_captcha_id" name="captcha_id" value="{}">
+      <div class="captcha-row">
+        <input type="text" id="captcha_code" name="captcha_code" minlength="4" maxlength="4" required autocomplete="off" aria-describedby="login-cap-hint" data-error="login-cap-err" placeholder="4 位字符">
+        <img id="login_captcha_img" class="captcha-img" src="{uri}" alt="点击刷新验证码" title="点击刷新验证码" onclick="refreshCaptcha('login_captcha_img','login_captcha_id')">
+      </div>
+      <div id="login-cap-err" class="error-msg">{}<span>请输入 4 位图形验证码。</span></div>
+    </div>
+    <button type="submit" class="btn btn-primary btn-block">登录</button>
+  </form>
+  <p class="hint" style="text-align:center;margin-top:14px">还没有账号？<a href="/register">立即注册</a></p>
+</div>"#,
+        icons::user(18),
+        esc(next_url),
+        esc(prev_login),
+        icons::alert_circle(14),
+        icons::alert_circle(14),
+        esc(captcha_id),
+        icons::alert_circle(14)
+    );
+    layout(ctx, &body)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn account_page(
+    ctx: &LayoutCtx<'_>,
+    csrf: &str,
+    login_name: &str,
+    snapshot: Option<&WebsiteAccount>,
+    cash_shop: Option<&CashShopSummary>,
+    has_cashshop_key: bool,
+    logs: &[RedeemLogRow],
+    ok: Option<&str>,
+    err: Option<&str>,
+) -> String {
+    let mut body = format!(
+        r#"<div class="page-head"><div><h1>{}<span>个人中心</span></h1><p>当前登录账号：<strong>{}</strong></p></div><a class="btn btn-primary" href="/redeem">{}<span>兑换码中心</span></a></div>"#,
+        icons::user(22),
+        esc(login_name),
+        icons::ticket(15)
+    );
+    body.push_str(&render_alert(ok, err));
+
+    body.push_str(r#"<div class="grid grid-4" style="margin-bottom:18px">"#);
+    if let Some(acc) = snapshot {
+        let state_badge = if acc.state == "Normal" || acc.state == "GameMaster" {
+            format!(r#"<span class="badge badge-green">{}</span>"#, account_state_label(&acc.state))
+        } else {
+            format!(r#"<span class="badge badge-red">{}</span>"#, account_state_label(&acc.state))
+        };
+        let online_text = if acc.is_online {
+            r#"<span class="badge badge-green">游戏中在线</span>"#
+        } else if acc.is_offline_leveling {
+            r#"<span class="badge badge-amber">离线挂机中</span>"#
+        } else {
+            r#"<span class="badge badge-gray">当前离线</span>"#
+        };
+        let _ = write!(
+            body,
+            r#"<div class="stat-card"><div class="label">账号状态</div><div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">{state_badge}{online_text}</div><div class="sub">在线状态为登录网站时快照</div></div>"#
+        );
+    } else {
+        body.push_str(r#"<div class="stat-card"><div class="label">账号状态</div><div class="value" style="font-size:1.1rem">已登录</div><div class="sub">重新登录可刷新角色快照</div></div>"#);
+    }
+
+    if let Some(cs) = cash_shop {
+        let _ = write!(
+            body,
+            r#"<div class="stat-card"><div class="label">WCoin (C) 积分</div><div class="value gold">{}</div><div class="sub">最近存档余额</div></div>
+<div class="stat-card"><div class="label">WCoin (P) 绑定币</div><div class="value green">{}</div><div class="sub">最近存档余额</div></div>
+<div class="stat-card"><div class="label">哥布林积分</div><div class="value amber">{}</div><div class="sub">最近存档余额</div></div>"#,
+            format_number(cs.w_coin_c),
+            format_number(cs.w_coin_p),
+            format_number(cs.goblin_points)
+        );
+    } else if has_cashshop_key {
+        body.push_str(r#"<div class="stat-card" style="grid-column:span 2"><div class="label">商城资产</div><div class="sub" style="margin-top:8px">暂未读取到余额，请稍后刷新或进入游戏商城查看。</div></div>"#);
+    } else {
+        body.push_str(r#"<div class="stat-card" style="grid-column:span 2"><div class="label">商城资产说明</div><div class="sub" style="margin-top:8px">兑换码发放的 WCoinC / WCoinP / 哥布林积分将在您下次打开游戏内商城（按 X 键）时自动到账。</div></div>"#);
+    }
+    body.push_str("</div>");
+
+    body.push_str(&format!(r#"<section class="card"><h2>{}<span>我的角色</span></h2>"#, icons::sword(18)));
+    match snapshot {
+        Some(acc) if !acc.characters.is_empty() => {
+            body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="my-chars-cap" class="table-wrapper"><table><caption id="my-chars-cap">当前账号下的角色列表与位置快照</caption><thead><tr><th>角色名</th><th>职业</th><th>等级</th><th>大师</th><th>转生</th><th>金币 (Zen)</th><th>所在位置</th><th>操作</th></tr></thead><tbody>"#);
+            for ch in &acc.characters {
+                let encoded = urlencoding::encode(&ch.name);
+                let _ = write!(
+                    body,
+                    r#"<tr><th><a href="/characters/{encoded}">{}</a></th><td data-label="职业">{}</td><td data-label="等级" class="mono">{}</td><td data-label="大师" class="mono">{}</td><td data-label="转生" class="mono">{}</td><td data-label="金币" class="mono">{}</td><td data-label="位置">{} ({}, {})</td><td data-label="操作"><a class="btn btn-sm" href="/characters/{encoded}">查看装备</a></td></tr>"#,
+                    esc(&ch.name),
+                    esc(&class_name_zh(&ch.class_name)),
+                    ch.level,
+                    ch.master_level,
+                    ch.resets,
+                    format_number(ch.money),
+                    esc(&map_name_zh(ch.map_name.as_deref())),
+                    ch.position_x,
+                    ch.position_y
+                );
+            }
+            body.push_str("</tbody></table></div>");
+        }
+        Some(_) => body.push_str(r#"<div class="empty">您的账号下还没有创建角色，登录游戏即可创建。</div>"#),
+        None => body.push_str(r#"<div class="empty">会话快照已过期，重新登录后即可查看最新角色与坐标。</div>"#),
+    }
+    body.push_str("</section>");
+
+    let redeem_card = if ctx.settings.allow_redeem {
+        format!(
+            r#"<section class="card gold">
+  <h2>{}<span>快速兑换奖励码</span></h2>
+  <p class="muted">奖励直接发放到账号 <strong>{}</strong>，进游戏打开商城按 X 自动到账。</p>
+  <form method="post" action="/redeem">
+    <input type="hidden" name="csrf" value="{}">
+    <input type="hidden" name="from" value="account">
+    <div class="field">
+      <label for="code">兑换码</label>
+      <span id="acc-code-hint" class="hint">支持 WCoinC / WCoinP / 哥布林积分兑换码，不区分大小写。</span>
+      <input type="text" id="code" name="code" required aria-describedby="acc-code-hint" data-error="acc-code-err" placeholder="例如：MU-XXXX-XXXX-XXXX" style="text-transform:uppercase;letter-spacing:1.2px">
+      <div id="acc-code-err" class="error-msg">{}<span>请输入兑换码。</span></div>
+    </div>
+    <button type="submit" class="btn btn-primary btn-block">立即兑换</button>
+  </form>
+</section>"#,
+            icons::ticket(18),
+            esc(login_name),
+            esc(csrf),
+            icons::alert_circle(14)
+        )
+    } else {
+        format!(
+            r#"<section class="card"><h2>{}<span>兑换功能维护中</span></h2><div class="alert alert-info">{}<span>管理员暂时关闭了兑换码入口，请稍后再试。</span></div></section>"#,
+            icons::ticket(18),
+            icons::info(16)
+        )
+    };
+
+    let _ = write!(
+        body,
+        r#"<div class="grid grid-2">
+  {redeem_card}
+  <section class="card">
+    <h2>{}<span>修改游戏密码</span></h2>
+    <p class="muted">请先退出游戏角色（离线挂机状态同样无法修改）。</p>
+    <form method="post" action="/account/password">
+      <input type="hidden" name="csrf" value="{}">
+      <div class="field">
+        <label for="current_password">当前密码</label>
+        <input type="password" id="current_password" name="current_password" maxlength="20" required autocomplete="current-password">
+      </div>
+      <div class="form-row">
+        <div class="field">
+          <label for="new_password">新密码</label>
+          <span id="acc-npwd-hint" class="hint">3～20 位可见英文字符。</span>
+          <input type="password" id="new_password" name="new_password" minlength="3" maxlength="20" pattern="[\x20-\x7E]{{3,20}}" required autocomplete="new-password" aria-describedby="acc-npwd-hint">
+        </div>
+        <div class="field">
+          <label for="confirm_password">确认新密码</label>
+          <input type="password" id="confirm_password" name="confirm_password" minlength="3" maxlength="20" required autocomplete="new-password">
+        </div>
+      </div>
+      <button type="submit" class="btn btn-block">确认修改密码</button>
+    </form>
+  </section>
+</div>"#,
+        icons::key(18),
+        esc(csrf)
+    );
+
+    if let Some(cs) = cash_shop {
+        if !cs.grants.is_empty() {
+            body.push_str(&format!(
+                r#"<section class="card"><h2>{}<span>游戏商城发放记录（含待领取）</span></h2><div tabindex="0" role="region" aria-labelledby="cs-grants-cap" class="table-wrapper"><table><caption id="cs-grants-cap">最近 15 笔商城积分变动记录</caption><thead><tr><th>币种</th><th>金额</th><th>说明</th><th>发放时间</th><th>到账状态</th></tr></thead><tbody>"#,
+                icons::coins(18)
+            ));
+            for g in cs.grants.iter().take(15) {
+                let status_badge = if let Some(ref applied) = g.applied_at {
+                    format!(r#"<span class="badge badge-green">已到账 {}</span>"#, esc(&format_utc_to_beijing(applied)))
+                } else {
+                    r#"<span class="badge badge-amber">待打开商城领取</span>"#.to_string()
+                };
+                let sign = if g.amount >= 0 { "+" } else { "" };
+                let _ = write!(
+                    body,
+                    r#"<tr><th>{}</th><td data-label="金额" class="mono">{sign}{}</td><td data-label="说明">{}</td><td data-label="时间" class="mono">{}</td><td data-label="状态">{status_badge}</td></tr>"#,
+                    esc(coin_type_label(&g.coin_type)),
+                    format_number(g.amount as i64),
+                    esc(g.reason.as_deref().unwrap_or("-")),
+                    esc(&format_utc_to_beijing(&g.created_at))
+                );
+            }
+            body.push_str("</tbody></table></div></section>");
+        }
+    }
+
+    body.push_str(&format!(r#"<section class="card"><h2>{}<span>我的兑换记录</span></h2>"#, icons::history(18)));
+    if logs.is_empty() {
+        body.push_str(r#"<div class="empty">暂无兑换记录。</div>"#);
+    } else {
+        body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="my-logs-cap" class="table-wrapper"><table><caption id="my-logs-cap">本账号通过门户兑换的历史记录</caption><thead><tr><th>兑换码</th><th>币种</th><th>数量</th><th>时间（北京时间）</th><th>状态</th></tr></thead><tbody>"#);
+        for l in logs {
+            let sign = if l.amount >= 0 { "+" } else { "" };
+            let _ = write!(
+                body,
+                r#"<tr><th class="mono">{}</th><td data-label="币种">{}</td><td data-label="数量" class="mono">{sign}{}</td><td data-label="时间" class="mono">{}</td><td data-label="状态">{}</td></tr>"#,
+                esc(&l.code_text),
+                esc(coin_type_label(&l.coin_type)),
+                format_number(l.amount),
+                esc(&format_utc_to_beijing(&l.created_at)),
+                status_badge_html(&l.status)
+            );
+        }
+        body.push_str("</tbody></table></div>");
+    }
+    body.push_str("</section>");
+
+    layout(ctx, &body)
+}
+
+pub fn redeem_page(
+    ctx: &LayoutCtx<'_>,
+    csrf: Option<&str>,
+    ok: Option<&str>,
+    err: Option<&str>,
+) -> String {
+    let alert = render_alert(ok, err);
+    let inner = if !ctx.settings.allow_redeem {
+        format!(r#"<div class="alert alert-info">{}<span>管理员暂时关闭了兑换码功能，请稍后再试。</span></div>"#, icons::info(16))
+    } else if let Some(login) = ctx.player_login {
+        format!(
+            r#"<p class="muted">当前领取账号：<strong>{}</strong>（发放后进入游戏按 X 打开商城自动到账）</p>
+<form method="post" action="/redeem">
+  <input type="hidden" name="csrf" value="{}">
+  <input type="hidden" name="from" value="redeem">
+  <div class="field">
+    <label for="code">兑换码</label>
+    <span id="rdm-hint" class="hint">请粘贴或输入收到的兑换码，不区分大小写。</span>
+    <input type="text" id="code" name="code" required autocomplete="off" aria-describedby="rdm-hint" data-error="rdm-err" placeholder="例如：MU-XXXX-XXXX-XXXX" style="text-transform:uppercase;letter-spacing:1.5px;font-size:1.05rem">
+    <div id="rdm-err" class="error-msg">{}<span>请输入兑换码。</span></div>
+  </div>
+  <button type="submit" class="btn btn-primary btn-block">立即兑换</button>
+</form>
+<p class="hint" style="text-align:center;margin-top:14px"><a href="/account">前往个人中心查看资产与兑换记录</a></p>"#,
+            esc(login),
+            esc(csrf.unwrap_or("")),
+            icons::alert_circle(14)
+        )
+    } else {
+        format!(
+            r#"<div class="alert alert-info">{}<span>请先登录您的游戏账号，再进行兑换码领取。</span></div>
+<div style="display:flex;gap:10px;flex-wrap:wrap">
+  <a class="btn btn-primary" style="flex:1" href="/login?next=/redeem">登录游戏账号</a>
+  <a class="btn" style="flex:1" href="/register">注册新账号</a>
+</div>"#,
+            icons::info(16)
+        )
+    };
+
+    let body = format!(
+        r#"<div class="card gold form-narrow">
+  <h2>{}<span>兑换码中心</span></h2>
+  {alert}
+  {inner}
+</div>
+<div class="card form-narrow">
+  <h3>{}<span>兑换说明</span></h3>
+  <ul style="margin:0;padding-left:20px;color:var(--muted);font-size:0.9rem;display:grid;gap:6px">
+    <li>支持发放 <strong>WCoin (C)</strong>、<strong>WCoin (P)</strong> 与 <strong>哥布林积分</strong>。</li>
+    <li>通过 OpenMU 官方幂等接口发币，无需下线，下次打开游戏内商城自动到账。</li>
+    <li>若提示“待核对”，请勿重复操作，联系管理员在后台核对后一键幂等重试。</li>
+  </ul>
+</div>"#,
+        icons::ticket(18),
+        icons::info(16)
+    );
+    layout(ctx, &body)
+}
+
+pub fn ranking_page(
+    ctx: &LayoutCtx<'_>,
+    tab: &str,
+    class_filter: Option<u8>,
+    char_ranking: Result<&[RankingEntry], &str>,
+    mg_type: Option<&str>,
+    mg_days: Option<i32>,
+    mg_ranking: Result<&MiniGameRanking, &str>,
+) -> String {
+    let mut body = format!(
+        r#"<div class="page-head"><div><h1>{}<span>全服排行榜</span></h1><p>实时同步 OpenMU 数据（点击角色名可查看公开装备档案）</p></div></div>
+<nav class="tabs" aria-label="排行榜分类">
+  <a class="tab"{} href="/ranking?tab=level">角色综合榜</a>
+  <a class="tab"{} href="/ranking?tab=minigame">小游戏积分榜</a>
+</nav>"#,
+        icons::trophy(22),
+        if tab != "minigame" { r#" aria-current="page""# } else { "" },
+        if tab == "minigame" { r#" aria-current="page""# } else { "" }
+    );
+
+    if tab == "minigame" {
+        body.push_str(r#"<section class="card">"#);
+        match mg_ranking {
+            Ok(mg) => {
+                body.push_str(r#"<div class="tabs">"#);
+                for t in &mg.available_types {
+                    let active = mg.mini_game_type.as_deref() == Some(t.as_str())
+                        || (mg_type.is_none() && mg.mini_game_type.as_deref() == Some(t.as_str()));
+                    let _ = write!(
+                        body,
+                        r#"<a class="tab{}" href="/ranking?tab=minigame&type={}&days={}">{}</a>"#,
+                        if active { " active" } else { "" },
+                        urlencoding::encode(t),
+                        mg_days.unwrap_or(0),
+                        esc(&mini_game_label(t))
+                    );
+                }
+                body.push_str("</div>");
+                let cur_type = mg.mini_game_type.as_deref().unwrap_or("");
+                let _ = write!(
+                    body,
+                    r#"<div class="tabs">
+  <a class="tab{}" href="/ranking?tab=minigame&type={}&days=0">全部时间</a>
+  <a class="tab{}" href="/ranking?tab=minigame&type={}&days=7">近 7 天</a>
+  <a class="tab{}" href="/ranking?tab=minigame&type={}&days=30">近 30 天</a>
+</div>"#,
+                    if mg_days.unwrap_or(0) == 0 { " active" } else { "" },
+                    urlencoding::encode(cur_type),
+                    if mg_days == Some(7) { " active" } else { "" },
+                    urlencoding::encode(cur_type),
+                    if mg_days == Some(30) { " active" } else { "" },
+                    urlencoding::encode(cur_type),
+                );
+                if mg.entries.is_empty() {
+                    body.push_str(r#"<div class="empty">暂无上榜记录。</div>"#);
+                } else {
+                    body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="mg-rank-cap" class="table-wrapper"><table><caption id="mg-rank-cap">小游戏总积分排行榜</caption><thead><tr><th>角色名</th><th>排名</th><th>职业</th><th>总积分</th><th>最高单场</th><th>参与场次</th></tr></thead><tbody>"#);
+                    for e in &mg.entries {
+                        let rc = rank_class(e.rank);
+                        let enc = urlencoding::encode(&e.character_name);
+                        let _ = write!(
+                            body,
+                            r#"<tr><th><a href="/characters/{enc}">{}</a></th><td data-label="排名" class="{rc}">#{}</td><td data-label="职业">{}</td><td data-label="总积分" class="mono">{}</td><td data-label="最高单场" class="mono">{}</td><td data-label="场次">{}</td></tr>"#,
+                            esc(&e.character_name),
+                            e.rank,
+                            esc(&class_name_zh(&e.class_name)),
+                            format_number(e.total_score),
+                            format_number(e.best_score as i64),
+                            e.game_count
+                        );
+                    }
+                    body.push_str("</tbody></table></div>");
+                }
+            }
+            Err(e) => {
+                let _ = write!(body, r#"<div class="alert alert-err">{}<span>{}</span></div>"#, icons::alert_circle(16), esc(e));
+            }
+        }
+        body.push_str("</section>");
+    } else {
+        body.push_str(r#"<section class="card"><div class="tabs">"#);
+        let _ = write!(
+            body,
+            r#"<a class="tab{}" href="/ranking?tab=level">全职业</a>"#,
+            if class_filter.is_none() { " active" } else { "" }
+        );
+        for (cid, label) in class_filter_options() {
+            let _ = write!(
+                body,
+                r#"<a class="tab{}" href="/ranking?tab=level&class={cid}">{label}</a>"#,
+                if class_filter == Some(*cid) { " active" } else { "" }
+            );
+        }
+        body.push_str("</div>");
+        match char_ranking {
+            Ok(list) if !list.is_empty() => {
+                body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="char-rank-cap" class="table-wrapper"><table><caption id="char-rank-cap">按转生、大师等级、等级排序的角色综合榜（Top 100）</caption><thead><tr><th>角色名</th><th>排名</th><th>职业</th><th>转生</th><th>大师等级</th><th>等级</th><th>所属战盟</th></tr></thead><tbody>"#);
+                for r in list {
+                    let rc = rank_class(r.rank);
+                    let enc = urlencoding::encode(&r.name);
+                    let guild = r.guild_name.as_deref().unwrap_or("-");
+                    let _ = write!(
+                        body,
+                        r#"<tr><th><a href="/characters/{enc}">{}</a></th><td data-label="排名" class="{rc}">#{}</td><td data-label="职业">{}</td><td data-label="转生" class="mono">{}</td><td data-label="大师等级" class="mono">{}</td><td data-label="等级" class="mono">{}</td><td data-label="战盟">{}</td></tr>"#,
+                        esc(&r.name),
+                        r.rank,
+                        esc(&class_name_zh(&r.class_name)),
+                        r.resets,
+                        r.master_level,
+                        r.level,
+                        esc(guild)
+                    );
+                }
+                body.push_str("</tbody></table></div>");
+            }
+            Ok(_) => body.push_str(r#"<div class="empty">暂无符合条件的角色。</div>"#),
+            Err(e) => {
+                let _ = write!(body, r#"<div class="alert alert-err">{}<span>{}</span></div>"#, icons::alert_circle(16), esc(e));
+            }
+        }
+        body.push_str("</section>");
+    }
+
+    layout(ctx, &body)
+}
+
+pub fn character_page(
+    ctx: &LayoutCtx<'_>,
+    query_name: &str,
+    result: Result<Option<&WebsiteCharacter>, &str>,
+) -> String {
+    let mut body = String::new();
+    match result {
+        Ok(Some(ch)) => {
+            let guild = ch.guild_name.as_deref().unwrap_or("无战盟");
+            let _ = write!(
+                body,
+                r#"<div class="page-head">
+  <div><h1>{}<span>{}</span></h1><p>{} · 战盟：{}</p></div>
+  <a class="btn" href="/ranking">返回排行榜</a>
+</div>
+<div class="grid grid-4" style="margin-bottom:18px">
+  <div class="stat-card"><div class="label">职业</div><div class="value" style="font-size:1.25rem">{}</div></div>
+  <div class="stat-card"><div class="label">当前等级</div><div class="value gold">{}</div></div>
+  <div class="stat-card"><div class="label">大师等级</div><div class="value green">{}</div></div>
+  <div class="stat-card"><div class="label">转生次数</div><div class="value amber">{}</div></div>
+</div>
+<section class="card"><h2>{}<span>当前穿戴装备</span></h2>"#,
+                icons::shield(22),
+                esc(&ch.name),
+                esc(&class_name_zh(&ch.class_name)),
+                esc(guild),
+                esc(&class_name_zh(&ch.class_name)),
+                ch.level,
+                ch.master_level,
+                ch.resets,
+                icons::sword(18)
+            );
+            if ch.equipped_items.is_empty() {
+                body.push_str(r#"<div class="empty">该角色当前未穿戴装备。</div>"#);
+            } else {
+                let mut items = ch.equipped_items.clone();
+                items.sort_by_key(|i| i.slot);
+                body.push_str(r#"<div class="grid grid-3">"#);
+                for it in &items {
+                    let cls = if it.is_ancient {
+                        "item-card anc"
+                    } else if it.is_excellent {
+                        "item-card exc"
+                    } else {
+                        "item-card"
+                    };
+                    let lv = if it.level > 0 { format!(" +{}", it.level) } else { String::new() };
+                    let mut tags = String::new();
+                    if it.is_ancient { tags.push_str(r#"<span class="badge badge-blue">套装</span> "#); }
+                    if it.is_excellent { tags.push_str(r#"<span class="badge badge-green">卓越</span> "#); }
+                    if it.has_skill { tags.push_str(r#"<span class="badge badge-purple">带技能</span> "#); }
+                    if it.sockets > 0 {
+                        let _ = write!(tags, r#"<span class="badge badge-amber">{}孔镶嵌</span> "#, it.sockets);
+                    }
+                    let mut opts_html = String::new();
+                    if let Some(ref set_name) = it.ancient_set_name {
+                        let _ = write!(opts_html, "<li>套装：{}</li>", esc(set_name));
+                    }
+                    for opt in &it.options {
+                        let val = match opt.value {
+                            Some(v) if v != 0.0 => format!(" {}", v),
+                            _ => String::new(),
+                        };
+                        let attr = opt.attribute.as_deref().unwrap_or("");
+                        let agg = if opt.aggregate.as_deref() == Some("Multiplicate") { " (倍率)" } else { "" };
+                        let _ = write!(
+                            opts_html,
+                            "<li>{}{}{}{}</li>",
+                            esc(&option_type_zh(&opt.kind)),
+                            if attr.is_empty() { String::new() } else { format!(" · {}", esc(attr)) },
+                            esc(&val),
+                            agg
+                        );
+                    }
+                    let _ = write!(
+                        body,
+                        r#"<div class="{cls}"><div class="item-slot">{}</div><div class="item-name">{}{lv}</div><div>{tags}</div>{}</div>"#,
+                        esc(slot_label(it.slot)),
+                        esc(&it.name),
+                        if opts_html.is_empty() { String::new() } else { format!(r#"<ul class="item-opts">{opts_html}</ul>"#) }
+                    );
+                }
+                body.push_str("</div>");
+            }
+            body.push_str("</section>");
+        }
+        Ok(None) => {
+            let _ = write!(
+                body,
+                r#"<div class="card"><h2>未找到角色</h2><div class="empty">没有找到名为 <strong>{}</strong> 的角色。</div><div style="text-align:center"><a class="btn" href="/ranking">返回排行榜</a></div></div>"#,
+                esc(query_name)
+            );
+        }
+        Err(e) => {
+            let _ = write!(body, r#"<div class="card"><h2>加载失败</h2><div class="alert alert-err">{}<span>{}</span></div></div>"#, icons::alert_circle(16), esc(e));
+        }
+    }
+    layout(ctx, &body)
+}
+
+pub fn events_page(ctx: &LayoutCtx<'_>, events: Result<&[ServerEvents], &str>) -> String {
+    let mut body = format!(
+        r#"<div class="page-head"><div><h1>{}<span>活动预告</span></h1><p>以下时间已自动换算为北京时间（UTC+8）</p></div></div>"#,
+        icons::calendar(22)
+    );
+    match events {
+        Ok(servers) if !servers.is_empty() => {
+            for (idx, sv) in servers.iter().enumerate() {
+                let _ = write!(body, r#"<section class="card"><h2>{}<span>{}</span></h2>"#, icons::server(18), esc(&sv.server_name));
+                if sv.events.is_empty() {
+                    body.push_str(r#"<div class="empty">该线路暂无定时活动。</div>"#);
+                } else {
+                    let _ = write!(
+                        body,
+                        r#"<div tabindex="0" role="region" aria-labelledby="ev-cap-{idx}" class="table-wrapper"><table><caption id="ev-cap-{idx}">{} 定时活动排期</caption><thead><tr><th>活动名称</th><th>下次开启时间（北京时间）</th><th>倒计时</th></tr></thead><tbody>"#,
+                        esc(&sv.server_name)
+                    );
+                    for ev in &sv.events {
+                        let _ = write!(
+                            body,
+                            r#"<tr><th>{}</th><td data-label="开启时间" class="mono">{}</td><td data-label="倒计时"><span class="badge badge-amber">{}</span></td></tr>"#,
+                            esc(&event_name_zh(&ev.name)),
+                            esc(&format_utc_to_beijing(&ev.next_start_utc)),
+                            esc(&format_countdown(&ev.next_start_utc))
+                        );
+                    }
+                    body.push_str("</tbody></table></div>");
+                }
+                body.push_str("</section>");
+            }
+        }
+        Ok(_) => body.push_str(r#"<div class="card"><div class="empty">当前没有已启动的游戏服务器。</div></div>"#),
+        Err(e) => {
+            let _ = write!(body, r#"<div class="alert alert-err">{}<span>{}</span></div>"#, icons::alert_circle(16), esc(e));
+        }
+    }
+    layout(ctx, &body)
+}
+
+// === Admin Login ===
+pub fn admin_login_page(ctx: &LayoutCtx<'_>, err: Option<&str>) -> String {
+    let alert = render_alert(None, err);
+    let body = format!(
+        r#"<div class="card gold form-narrow">
+  <h2>{}<span>门户管理后台登录</span></h2>
+  <p class="muted">请输入部署环境变量 <code>ADMIN_PASSWORD</code> 中的管理员密码。</p>
+  {alert}
+  <form method="post" action="/admin/login">
+    <div class="field">
+      <label for="admin_pwd">管理员密码</label>
+      <input type="password" id="admin_pwd" name="password" required autocomplete="current-password" autofocus>
+    </div>
+    <button type="submit" class="btn btn-primary btn-block">登录后台</button>
+  </form>
+</div>"#,
+        icons::shield(18)
+    );
+    layout(ctx, &body)
+}
+
+// === Admin 1: Overview Dashboard ===
+pub fn admin_overview_page(
+    ctx: &AdminCtx<'_>,
+    stats: &AdminStats,
+    trend: &[DailyPoint],
+    server_status: Result<&ServerStatus, &str>,
+    recent_logs: &[RedeemLogRow],
+    recent_audit: &[AuditLogRow],
+    ok: Option<&str>,
+    err: Option<&str>,
+) -> String {
+    let mut body = render_alert(ok, err);
+
+    let online_str = match server_status {
+        Ok(s) => format_number(s.players),
+        Err(_) => "--".to_string(),
+    };
+
+    let _ = write!(
+        body,
+        r#"<div class="grid grid-5" style="margin-bottom:18px">
+  <div class="stat-card"><div class="label">当前在线玩家{}</div><div class="value green">{online_str}</div><div class="sub">实时同步 OpenMU</div></div>
+  <div class="stat-card"><div class="label">可用 / 总兑换码{}</div><div class="value">{} <span style="font-size:0.95rem;color:var(--muted)">/ {}</span></div><div class="sub">今日成功兑换 {} 笔</div></div>
+  <div class="stat-card"><div class="label">累计核销成功{}</div><div class="value gold">{}</div><div class="sub">已启用公告 {} 条</div></div>
+  <div class="stat-card"><div class="label">待核对异常{}</div><div class="value {}">{}</div><div class="sub">可在日志页幂等重试</div></div>
+  <div class="stat-card"><div class="label">累计发放 WCoinC{}</div><div class="value" style="font-size:1.25rem">{}</div><div class="sub">P: {} · 哥布林: {}</div></div>
+</div>"#,
+        icons::users(14),
+        icons::ticket(14),
+        stats.active_codes,
+        stats.total_codes,
+        stats.today_redemptions,
+        icons::check_circle(14),
+        stats.total_redemptions,
+        stats.announcements_count,
+        icons::alert_circle(14),
+        if stats.uncertain_logs > 0 { "amber" } else { "" },
+        stats.uncertain_logs,
+        icons::coins(14),
+        format_number(stats.granted_wc_c),
+        format_number(stats.granted_wc_p),
+        format_number(stats.granted_gp)
+    );
+
+    let chart_svg = render_trend_svg(trend);
+    let _ = write!(
+        body,
+        r#"<div class="grid grid-2">
+  <section class="card">
+    <div class="card-head"><h2>{}<span>近 7 天核销趋势</span></h2><span class="badge badge-gray">北京时间</span></div>
+    <div class="chart-box">{chart_svg}</div>
+  </section>
+  <section class="card">
+    <div class="card-head"><h2>{}<span>游戏服务器状态</span></h2><a href="/admin/players" class="btn btn-sm">实时运维</a></div>"#,
+        icons::dashboard(16),
+        icons::server(16)
+    );
+    match server_status {
+        Ok(st) if !st.servers.is_empty() => {
+            body.push_str(r#"<div class="grid" style="gap:10px">"#);
+            for gs in &st.servers {
+                let pct = if gs.maximum_players > 0 { ((gs.players * 100) / gs.maximum_players).clamp(0, 100) } else { 0 };
+                let b = if gs.is_online { r#"<span class="badge badge-green">运行中</span>"# } else { r#"<span class="badge badge-red">停止</span>"# };
+                let _ = write!(
+                    body,
+                    r#"<div style="background:var(--bg-elev);border:1px solid var(--border);border-radius:8px;padding:10px 12px">
+  <div style="display:flex;justify-content:space-between;align-items:center"><strong>{}</strong>{b}</div>
+  <div class="sub">负载：<span class="mono">{} / {} ({pct}%)</span></div>
+  <div class="bar"><span style="width:{pct}%"></span></div>
+</div>"#,
+                    esc(&gs.name),
+                    gs.players,
+                    gs.maximum_players
+                );
+            }
+            body.push_str("</div>");
+        }
+        Ok(_) => body.push_str(r#"<div class="empty">暂无游戏线路。</div>"#),
+        Err(e) => { let _ = write!(body, r#"<div class="alert alert-err">{}<span>{}</span></div>"#, icons::alert_circle(16), esc(e)); }
+    }
+    body.push_str("</section></div>");
+
+    body.push_str(&format!(
+        r#"<div class="grid grid-2">
+  <section class="card"><div class="card-head"><h2>{}<span>最近核销动态</span></h2><a href="/admin/logs" class="btn btn-sm">全部日志</a></div>"#,
+        icons::scroll(16)
+    ));
+    if recent_logs.is_empty() {
+        body.push_str(r#"<div class="empty">暂无核销记录。</div>"#);
+    } else {
+        body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="ov-logs-cap" class="table-wrapper"><table><caption id="ov-logs-cap">最近 8 条兑换与发放记录</caption><thead><tr><th>账号</th><th>币种 / 数量</th><th>状态</th><th>时间</th></tr></thead><tbody>"#);
+        for l in recent_logs.iter().take(8) {
+            let sign = if l.amount >= 0 { "+" } else { "" };
+            let _ = write!(
+                body,
+                r#"<tr><th>{}</th><td data-label="资产" class="mono">{} {sign}{}</td><td data-label="状态">{}</td><td data-label="时间" class="mono">{}</td></tr>"#,
+                esc(&l.login_name),
+                esc(coin_type_short(&l.coin_type)),
+                format_number(l.amount),
+                status_badge_html(&l.status),
+                esc(&format_utc_to_beijing(&l.created_at))
+            );
+        }
+        body.push_str("</tbody></table></div>");
+    }
+    body.push_str("</section>");
+
+    body.push_str(&format!(
+        r#"<section class="card"><div class="card-head"><h2>{}<span>最近管理操作</span></h2><a href="/admin/audit" class="btn btn-sm">全部审计</a></div>"#,
+        icons::history(16)
+    ));
+    if recent_audit.is_empty() {
+        body.push_str(r#"<div class="empty">暂无操作日志。</div>"#);
+    } else {
+        body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="ov-audit-cap" class="table-wrapper"><table><caption id="ov-audit-cap">最近 8 条管理员操作审计</caption><thead><tr><th>操作</th><th>对象</th><th>时间</th></tr></thead><tbody>"#);
+        for a in recent_audit.iter().take(8) {
+            let _ = write!(
+                body,
+                r#"<tr><th>{}</th><td data-label="对象">{}</td><td data-label="时间" class="mono">{}</td></tr>"#,
+                esc(&a.action),
+                esc(&a.target),
+                esc(&format_utc_to_beijing(&a.created_at))
+            );
+        }
+        body.push_str("</tbody></table></div>");
+    }
+    body.push_str("</section></div>");
+
+    admin_layout(ctx, &body)
+}
+
+fn render_trend_svg(points: &[DailyPoint]) -> String {
+    if points.is_empty() {
+        return r#"<div class="empty">暂无趋势数据</div>"#.to_string();
+    }
+    let max_val = points.iter().map(|p| p.count).max().unwrap_or(0).max(1);
+    let w = 520.0_f64;
+    let h = 190.0_f64;
+    let pad_top = 24.0_f64;
+    let pad_bot = 30.0_f64;
+    let plot_h = h - pad_top - pad_bot;
+    let step = w / (points.len() as f64);
+    let bar_w = (step * 0.52).min(42.0);
+
+    let mut svg = format!(
+        r##"<svg class="chart-svg" viewBox="0 0 {w} {h}" role="img" aria-label="近7天兑换成功趋势柱状图">"##
+    );
+    // grid lines
+    for i in 0..=2 {
+        let y = pad_top + plot_h * (i as f64) / 2.0;
+        svg.push_str(&format!(
+            r##"<line x1="8" y1="{y:.1}" x2="512" y2="{y:.1}" stroke="#2e3b55" stroke-dasharray="4 4"/>"##
+        ));
+    }
+    for (idx, p) in points.iter().enumerate() {
+        let cx = step * (idx as f64) + step / 2.0;
+        let x = cx - bar_w / 2.0;
+        let bh = (p.count as f64 / max_val as f64) * plot_h;
+        let bh_draw = if p.count > 0 { bh.max(4.0) } else { 2.0 };
+        let y = pad_top + plot_h - bh_draw;
+        let fill = if p.count > 0 { "#22c55e" } else { "#334155" };
+        let _ = write!(
+            svg,
+            r##"<rect x="{x:.1}" y="{y:.1}" width="{bar_w:.1}" height="{bh_draw:.1}" rx="4" fill="{fill}"/><text x="{cx:.1}" y="{:.1}" text-anchor="middle" fill="#e2e8f0" font-size="11" font-weight="600">{}</text><text x="{cx:.1}" y="{:.1}" text-anchor="middle" fill="#94a3b8" font-size="11">{}</text>"##,
+            y - 6.0,
+            p.count,
+            h - 10.0,
+            esc(&p.label)
+        );
+    }
+    svg.push_str("</svg>");
+    svg
+}
+
+// === Admin 2: Redeem Codes Management ===
+#[allow(clippy::too_many_arguments)]
+pub fn admin_codes_page(
+    ctx: &AdminCtx<'_>,
+    codes: &[RedeemCodeRow],
+    notes: &[String],
+    filter: &CodeFilter<'_>,
+    generated: Option<&[String]>,
+    ok: Option<&str>,
+    err: Option<&str>,
+) -> String {
+    let mut body = render_alert(ok, err);
+
+    if let Some(list) = generated {
+        if !list.is_empty() {
+            let joined = list.join("\n");
+            let _ = write!(
+                body,
+                r#"<section class="card gold">
+  <div class="card-head">
+    <h2>{}<span>本次新生成 {} 个兑换码</span></h2>
+    <div class="inline-form">
+      <button type="button" class="btn btn-sm btn-primary" onclick="copyText('new-codes-box', this)">{}<span>一键复制全部</span></button>
+      <button type="button" class="btn btn-sm" onclick="downloadText('new-codes-box', 'mu-redeem-codes.txt')">{}<span>下载 TXT</span></button>
+    </div>
+  </div>
+  <textarea id="new-codes-box" class="code-box" readonly>{}</textarea>
+</section>"#,
+                icons::check_circle(16),
+                list.len(),
+                icons::copy(14),
+                icons::download(14),
+                esc(&joined)
+            );
+        }
+    }
+
+    let _ = write!(
+        body,
+        r#"<section class="card">
+  <div class="card-head"><h2>{}<span>批量生成兑换码</span></h2></div>
+  <form method="post" action="/admin/codes/generate">
+    <input type="hidden" name="csrf" value="{}">
+    <div class="form-row">
+      <div class="field">
+        <label for="coin_type">奖励币种</label>
+        <select id="coin_type" name="coin_type">
+          <option value="WCoinC">WCoin (C) 积分</option>
+          <option value="WCoinP">WCoin (P) 绑定币</option>
+          <option value="GoblinPoints">哥布林积分</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="amount">单次奖励数量</label>
+        <input type="number" id="amount" name="amount" min="1" max="10000000" value="1000" required>
+      </div>
+      <div class="field">
+        <label for="quantity">生成个数</label>
+        <input type="number" id="quantity" name="quantity" min="1" max="500" value="10" required>
+      </div>
+      <div class="field">
+        <label for="max_uses">每码可用次数</label>
+        <input type="number" id="max_uses" name="max_uses" min="1" max="100000" value="1" required>
+      </div>
+      <div class="field">
+        <label for="prefix">前缀（可选）</label>
+        <input type="text" id="prefix" name="prefix" maxlength="10" value="MU" placeholder="VIP / NEW">
+      </div>
+      <div class="field">
+        <label for="expires_days">有效天数（0=永久）</label>
+        <input type="number" id="expires_days" name="expires_days" min="0" max="3650" value="30">
+      </div>
+    </div>
+    <div class="form-row" style="align-items:end">
+      <div class="field" style="grid-column:span 2;margin-bottom:0">
+        <label for="note">批次备注</label>
+        <input type="text" id="note" name="note" maxlength="100" placeholder="例如：开服新手礼包 / QQ群活动奖励">
+      </div>
+      <div class="field" style="margin-bottom:8px">
+        <label class="checkbox-line"><input type="checkbox" name="per_account_once" value="1" checked> 每账号限兑 1 次</label>
+      </div>
+      <div class="field" style="margin-bottom:0">
+        <button type="submit" class="btn btn-primary btn-block">{}<span>立即生成</span></button>
+      </div>
+    </div>
+  </form>
+</section>"#,
+        icons::plus(16),
+        esc(ctx.csrf),
+        icons::plus(15)
+    );
+
+    let qs = format!(
+        "q={}&status={}&coin={}&note={}",
+        urlencoding::encode(filter.search),
+        urlencoding::encode(filter.status),
+        urlencoding::encode(filter.coin_type),
+        urlencoding::encode(filter.note),
+    );
+    let mut note_opts = format!(r#"<option value=""{}>全部批次</option>"#, if filter.note.is_empty() { " selected" } else { "" });
+    for n in notes {
+        let sel = if filter.note == n.as_str() { " selected" } else { "" };
+        let _ = write!(note_opts, r#"<option value="{}"{sel}>{}</option>"#, esc(n), esc(n));
+    }
+
+    let _ = write!(
+        body,
+        r#"<section class="card">
+  <div class="card-head">
+    <h2>{}<span>兑换码列表（最多展示 300 条）</span></h2>
+    <div class="inline-form">
+      <a class="btn btn-sm" href="/admin/codes/export?{qs}">{}<span>导出 CSV</span></a>
+      <a class="btn btn-sm" href="/admin/codes/export-txt?{qs}">{}<span>导出 TXT</span></a>
+    </div>
+  </div>
+  <form method="get" action="/admin/codes" class="inline-form" style="margin-bottom:12px">
+    <input type="text" name="q" value="{}" placeholder="搜索兑换码或备注">
+    <select name="status">
+      <option value=""{}>全部状态</option>
+      <option value="active"{}>可用中</option>
+      <option value="used"{}>已领完</option>
+      <option value="disabled"{}>已停用</option>
+      <option value="expired"{}>已过期</option>
+    </select>
+    <select name="coin">
+      <option value=""{}>全部币种</option>
+      <option value="WCoinC"{}>WCoinC</option>
+      <option value="WCoinP"{}>WCoinP</option>
+      <option value="GoblinPoints"{}>GoblinPoints</option>
+    </select>
+    <select name="note">{note_opts}</select>
+    <button type="submit" class="btn btn-sm btn-primary">{}<span>筛选</span></button>
+    <a href="/admin/codes" class="btn btn-sm">重置</a>
+  </form>
+  <div class="bulk-bar">
+    <span>已勾选 <strong id="bulk-selected-count" class="mono">0</strong> 项</span>
+    <div class="inline-form">
+      <form method="post" action="/admin/codes/batch" style="margin:0" onsubmit="return prepareBulkIds(this,'enable')">
+        <input type="hidden" name="csrf" value="{}"><input type="hidden" name="ids" value=""><input type="hidden" name="action" value="enable">
+        <button type="submit" class="btn btn-sm">批量启用</button>
+      </form>
+      <form method="post" action="/admin/codes/batch" style="margin:0" onsubmit="return prepareBulkIds(this,'disable')">
+        <input type="hidden" name="csrf" value="{}"><input type="hidden" name="ids" value=""><input type="hidden" name="action" value="disable">
+        <button type="submit" class="btn btn-sm">批量停用</button>
+      </form>
+      <form method="post" action="/admin/codes/batch" style="margin:0" onsubmit="return prepareBulkIds(this,'delete')" data-confirm-title="批量删除未使用的兑换码" data-confirm="将永久删除所选兑换码中「未使用过」的记录，已被领取过的会自动保留。确认继续？" data-confirm-label="确认删除">
+        <input type="hidden" name="csrf" value="{}"><input type="hidden" name="ids" value=""><input type="hidden" name="action" value="delete">
+        <button type="submit" class="btn btn-sm btn-danger">{}<span>批量删除未使用</span></button>
+      </form>
+    </div>
+  </div>"#,
+        icons::ticket(16),
+        icons::download(14),
+        icons::download(14),
+        esc(filter.search),
+        if filter.status.is_empty() { " selected" } else { "" },
+        if filter.status == "active" { " selected" } else { "" },
+        if filter.status == "used" { " selected" } else { "" },
+        if filter.status == "disabled" { " selected" } else { "" },
+        if filter.status == "expired" { " selected" } else { "" },
+        if filter.coin_type.is_empty() { " selected" } else { "" },
+        if filter.coin_type == "WCoinC" { " selected" } else { "" },
+        if filter.coin_type == "WCoinP" { " selected" } else { "" },
+        if filter.coin_type == "GoblinPoints" { " selected" } else { "" },
+        icons::search(14),
+        esc(ctx.csrf),
+        esc(ctx.csrf),
+        esc(ctx.csrf),
+        icons::trash(14)
+    );
+
+    if codes.is_empty() {
+        body.push_str(r#"<div class="empty">没有符合筛选条件的兑换码。</div>"#);
+    } else {
+        let now = chrono::Utc::now();
+        body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="codes-cap" class="table-wrapper"><table><caption id="codes-cap">兑换码明细列表</caption><thead><tr><th><input type="checkbox" aria-label="全选本页兑换码" onchange="toggleSelectAllCodes(this)"> 兑换码</th><th>币种</th><th>金额</th><th>已用/上限</th><th>状态</th><th>过期时间</th><th>备注</th><th>操作</th></tr></thead><tbody>"#);
+        for c in codes {
+            let expired = c
+                .expires_at
+                .as_deref()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .is_some_and(|dt| dt.with_timezone(&chrono::Utc) <= now);
+            let badge = if c.enabled == 0 {
+                r#"<span class="badge badge-red">已停用</span>"#
+            } else if expired {
+                r#"<span class="badge badge-gray">已过期</span>"#
+            } else if c.used_count >= c.max_uses {
+                r#"<span class="badge badge-amber">已领完</span>"#
+            } else {
+                r#"<span class="badge badge-green">可用</span>"#
+            };
+            let exp_text = c.expires_at.as_deref().map(format_utc_to_beijing).unwrap_or_else(|| "永不过期".to_string());
+            let toggle = if c.enabled == 1 {
+                format!(
+                    r#"<form method="post" action="/admin/codes/{}/disable" style="margin:0"><input type="hidden" name="csrf" value="{}"><button class="btn btn-sm" type="submit">停用</button></form>"#,
+                    c.id, esc(ctx.csrf)
+                )
+            } else {
+                format!(
+                    r#"<form method="post" action="/admin/codes/{}/enable" style="margin:0"><input type="hidden" name="csrf" value="{}"><button class="btn btn-sm" type="submit">启用</button></form>"#,
+                    c.id, esc(ctx.csrf)
+                )
+            };
+            let del = if c.used_count == 0 {
+                format!(
+                    r#"<form method="post" action="/admin/codes/{}/delete" style="margin:0" data-confirm-title="删除兑换码" data-confirm="确认永久删除兑换码 {}？" data-confirm-label="删除"><input type="hidden" name="csrf" value="{}"><button class="btn btn-sm btn-danger" type="submit">删除</button></form>"#,
+                    c.id, esc(&c.code), esc(ctx.csrf)
+                )
+            } else {
+                String::new()
+            };
+            let _ = write!(
+                body,
+                r#"<tr>
+  <th class="mono"><label class="checkbox-line" style="font-weight:700"><input type="checkbox" class="code-row-check" value="{}" onchange="updateBulkCount()"><span>{}</span></label></th>
+  <td data-label="币种">{}</td>
+  <td data-label="金额" class="mono">{}</td>
+  <td data-label="使用" class="mono">{} / {}</td>
+  <td data-label="状态">{badge}</td>
+  <td data-label="过期" class="mono">{}</td>
+  <td data-label="备注">{}</td>
+  <td data-label="操作"><div class="actions-cell"><button type="button" class="btn btn-sm" onclick="copyLiteral('{}')">复制</button>{toggle}{del}</div></td>
+</tr>"#,
+                c.id,
+                esc(&c.code),
+                esc(coin_type_short(&c.coin_type)),
+                format_number(c.amount),
+                c.used_count,
+                c.max_uses,
+                esc(&exp_text),
+                esc(&c.note),
+                esc(&c.code)
+            );
+        }
+        body.push_str("</tbody></table></div>");
+    }
+    body.push_str("</section>");
+    admin_layout(ctx, &body)
+}
+
+// === Admin 3: Redemption & Grant Logs ===
+pub fn admin_logs_page(
+    ctx: &AdminCtx<'_>,
+    logs: &[RedeemLogRow],
+    search: &str,
+    status_filter: &str,
+    ok: Option<&str>,
+    err: Option<&str>,
+) -> String {
+    let mut body = render_alert(ok, err);
+    let qs = format!("q={}&status={}", urlencoding::encode(search), urlencoding::encode(status_filter));
+    let _ = write!(
+        body,
+        r#"<section class="card">
+  <div class="card-head">
+    <h2>{}<span>核销与发放日志（最近 300 条）</span></h2>
+    <a class="btn btn-sm" href="/admin/logs/export?{qs}">{}<span>导出 CSV</span></a>
+  </div>
+  <form method="get" action="/admin/logs" class="inline-form" style="margin-bottom:12px">
+    <input type="text" name="q" value="{}" placeholder="搜索账号 / 兑换码 / 流水号">
+    <select name="status">
+      <option value=""{}>全部状态</option>
+      <option value="succeeded"{}>发放成功</option>
+      <option value="uncertain"{}>待核对（超时）</option>
+      <option value="pending"{}>处理中</option>
+      <option value="failed"{}>已失败回滚</option>
+    </select>
+    <button type="submit" class="btn btn-sm btn-primary">{}<span>查询</span></button>
+    <a href="/admin/logs" class="btn btn-sm">重置</a>
+  </form>"#,
+        icons::scroll(16),
+        icons::download(14),
+        esc(search),
+        if status_filter.is_empty() { " selected" } else { "" },
+        if status_filter == "succeeded" { " selected" } else { "" },
+        if status_filter == "uncertain" { " selected" } else { "" },
+        if status_filter == "pending" { " selected" } else { "" },
+        if status_filter == "failed" { " selected" } else { "" },
+        icons::search(14)
+    );
+
+    if logs.is_empty() {
+        body.push_str(r#"<div class="empty">暂无符合条件的日志记录。</div>"#);
+    } else {
+        body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="logs-cap" class="table-wrapper"><table><caption id="logs-cap">兑换码核销与管理员资产发放全量流水</caption><thead><tr><th>账号</th><th>兑换码</th><th>币种 / 数量</th><th>状态</th><th>时间（北京时间）</th><th>流水号 / 说明</th><th>操作</th></tr></thead><tbody>"#);
+        for l in logs {
+            let sign = if l.amount >= 0 { "+" } else { "" };
+            let retry = if l.status == "uncertain" || l.status == "pending" {
+                format!(
+                    r#"<form method="post" action="/admin/logs/{}/retry" style="margin:0"><input type="hidden" name="csrf" value="{}"><button class="btn btn-sm btn-primary" type="submit">{}<span>幂等重试</span></button></form>"#,
+                    l.id, esc(ctx.csrf), icons::refresh(13)
+                )
+            } else {
+                "-".to_string()
+            };
+            let err_note = l.error_message.as_deref().unwrap_or("");
+            let _ = write!(
+                body,
+                r#"<tr>
+  <th>{}</th>
+  <td data-label="兑换码" class="mono">{}</td>
+  <td data-label="数量" class="mono">{} {sign}{}</td>
+  <td data-label="状态">{}</td>
+  <td data-label="时间" class="mono">{}</td>
+  <td data-label="流水" class="mono" style="max-width:260px;word-break:break-all">{}{}</td>
+  <td data-label="操作">{retry}</td>
+</tr>"#,
+                esc(&l.login_name),
+                esc(&l.code_text),
+                esc(coin_type_short(&l.coin_type)),
+                format_number(l.amount),
+                status_badge_html(&l.status),
+                esc(&format_utc_to_beijing(&l.created_at)),
+                esc(&l.reference),
+                if err_note.is_empty() { String::new() } else { format!(r#"<br><span style="color:#fca5a5">{}</span>"#, esc(err_note)) }
+            );
+        }
+        body.push_str("</tbody></table></div>");
+    }
+    body.push_str("</section>");
+    admin_layout(ctx, &body)
+}
+
+// === Admin 4: Manual Grants & Balance Lookup ===
+pub fn admin_grants_page(
+    ctx: &AdminCtx<'_>,
+    lookup_login: &str,
+    lookup_result: Option<Result<Option<&CashShopSummary>, &str>>,
+    ok: Option<&str>,
+    err: Option<&str>,
+) -> String {
+    let mut body = render_alert(ok, err);
+    let _ = write!(
+        body,
+        r#"<div class="grid grid-2">
+  <section class="card">
+    <div class="card-head"><h2>{}<span>手动发放商城币</span></h2></div>
+    <p class="muted">直接向指定游戏账号发放积分，系统自动生成唯一流水号防重复。</p>
+    <form method="post" action="/admin/grant">
+      <input type="hidden" name="csrf" value="{}">
+      <input type="hidden" name="mode" value="grant">
+      <div class="field"><label for="grant_login">目标游戏账号</label><input type="text" id="grant_login" name="login_name" maxlength="10" required placeholder="输入精确的登录账号"></div>
+      <div class="form-row">
+        <div class="field"><label for="grant_coin">币种</label><select id="grant_coin" name="coin_type"><option value="WCoinC">WCoin (C) 积分</option><option value="WCoinP">WCoin (P) 绑定币</option><option value="GoblinPoints">哥布林积分</option></select></div>
+        <div class="field"><label for="grant_amount">发放数量</label><input type="number" id="grant_amount" name="amount" min="1" max="10000000" value="500" required></div>
+      </div>
+      <div class="field"><label for="grant_reason">发放原因</label><input type="text" id="grant_reason" name="reason" maxlength="120" value="管理员活动奖励"></div>
+      <button type="submit" class="btn btn-primary btn-block">确认发放</button>
+    </form>
+  </section>
+  <section class="card">
+    <div class="card-head"><h2>{}<span>手动扣除商城币</span></h2></div>
+    <p class="muted">用于误发回收或违规处罚，最低扣至 0（需弹窗二次确认）。</p>
+    <form method="post" action="/admin/grant" data-confirm-title="确认扣除玩家资产" data-confirm="即将从目标账号扣除指定数量的商城币，操作将写入审计日志。确认执行？" data-confirm-label="确认扣除">
+      <input type="hidden" name="csrf" value="{}">
+      <input type="hidden" name="mode" value="deduct">
+      <div class="field"><label for="ded_login">目标游戏账号</label><input type="text" id="ded_login" name="login_name" maxlength="10" required placeholder="输入精确的登录账号"></div>
+      <div class="form-row">
+        <div class="field"><label for="ded_coin">币种</label><select id="ded_coin" name="coin_type"><option value="WCoinC">WCoin (C) 积分</option><option value="WCoinP">WCoin (P) 绑定币</option><option value="GoblinPoints">哥布林积分</option></select></div>
+        <div class="field"><label for="ded_amount">扣除数量（填正数）</label><input type="number" id="ded_amount" name="amount" min="1" max="10000000" value="100" required></div>
+      </div>
+      <div class="field"><label for="ded_reason">扣除原因</label><input type="text" id="ded_reason" name="reason" maxlength="120" value="误发回收"></div>
+      <button type="submit" class="btn btn-danger btn-block">确认扣除</button>
+    </form>
+  </section>
+</div>"#,
+        icons::coins(16),
+        esc(ctx.csrf),
+        icons::alert_circle(16),
+        esc(ctx.csrf)
+    );
+
+    let _ = write!(
+        body,
+        r#"<section class="card"><div class="card-head"><h2>{}<span>玩家商城币余额查询</span></h2></div>"#,
+        icons::search(16)
+    );
+    if !ctx.has_cashshop_key {
+        body.push_str(&format!(
+            r#"<div class="alert alert-info">{}<span>尚未配置可选环境变量 <code>OPENMU_CASHSHOP_KEY</code>（在 OpenMU 后台创建 <strong>Cash Shop</strong> 角色密钥后填入 Portainer 环境变量即可启用实时余额查询）。</span></div>"#,
+            icons::info(16)
+        ));
+    } else {
+        let _ = write!(
+            body,
+            r#"<form method="get" action="/admin/grants" class="inline-form" style="margin-bottom:14px">
+  <input type="text" name="login" value="{}" maxlength="10" placeholder="输入游戏账号查询余额" required>
+  <button type="submit" class="btn btn-primary btn-sm">{}<span>查询余额</span></button>
+</form>"#,
+            esc(lookup_login),
+            icons::search(14)
+        );
+        match lookup_result {
+            Some(Ok(Some(cs))) => {
+                let _ = write!(
+                    body,
+                    r#"<div class="grid grid-3" style="margin-bottom:14px">
+  <div class="stat-card"><div class="label">WCoin (C)</div><div class="value gold">{}</div></div>
+  <div class="stat-card"><div class="label">WCoin (P)</div><div class="value green">{}</div></div>
+  <div class="stat-card"><div class="label">哥布林积分</div><div class="value amber">{}</div></div>
+</div>"#,
+                    format_number(cs.w_coin_c),
+                    format_number(cs.w_coin_p),
+                    format_number(cs.goblin_points)
+                );
+                if !cs.grants.is_empty() {
+                    body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="adm-cs-cap" class="table-wrapper"><table><caption id="adm-cs-cap">该账号最近商城币发放明细</caption><thead><tr><th>币种</th><th>金额</th><th>原因</th><th>操作者</th><th>时间</th><th>状态</th></tr></thead><tbody>"#);
+                    for g in cs.grants.iter().take(20) {
+                        let sign = if g.amount >= 0 { "+" } else { "" };
+                        let st = if let Some(ref ap) = g.applied_at {
+                            format!(r#"<span class="badge badge-green">已到账 {}</span>"#, esc(&format_utc_to_beijing(ap)))
+                        } else {
+                            r#"<span class="badge badge-amber">待领取</span>"#.to_string()
+                        };
+                        let _ = write!(
+                            body,
+                            r#"<tr><th>{}</th><td data-label="金额" class="mono">{sign}{}</td><td data-label="原因">{}</td><td data-label="操作者">{}</td><td data-label="时间" class="mono">{}</td><td data-label="状态">{st}</td></tr>"#,
+                            esc(coin_type_short(&g.coin_type)),
+                            format_number(g.amount as i64),
+                            esc(g.reason.as_deref().unwrap_or("-")),
+                            esc(g.granted_by.as_deref().unwrap_or("-")),
+                            esc(&format_utc_to_beijing(&g.created_at))
+                        );
+                    }
+                    body.push_str("</tbody></table></div>");
+                }
+            }
+            Some(Ok(None)) => {
+                body.push_str(r#"<div class="empty">未找到该游戏账号。</div>"#);
+            }
+            Some(Err(e)) => {
+                let _ = write!(body, r#"<div class="alert alert-err">{}<span>{}</span></div>"#, icons::alert_circle(16), esc(e));
+            }
+            None => {}
+        }
+    }
+    body.push_str("</section>");
+    admin_layout(ctx, &body)
+}
+
+// === Admin 5: Players & Optional Live Operator Tools ===
+#[allow(clippy::too_many_arguments)]
+pub fn admin_players_page(
+    ctx: &AdminCtx<'_>,
+    char_query: &str,
+    char_res: Option<Result<Option<&WebsiteCharacter>, &str>>,
+    online_query: &str,
+    online_res: Option<Result<bool, &str>>,
+    ranking: Result<&[RankingEntry], &str>,
+    server_status: Result<&ServerStatus, &str>,
+    ok: Option<&str>,
+    err: Option<&str>,
+) -> String {
+    let mut body = render_alert(ok, err);
+
+    // 实时运维工具（Operator 密钥解锁）
+    body.push_str(&format!(
+        r#"<section class="card"><div class="card-head"><h2>{}<span>实时游戏运维工具</span></h2>{}</div>"#,
+        icons::send(16),
+        if ctx.has_operator_key {
+            r#"<span class="badge badge-green">已连接 Operator 密钥</span>"#
+        } else {
+            r#"<span class="badge badge-gray">未启用</span>"#
+        }
+    ));
+    if !ctx.has_operator_key {
+        body.push_str(&format!(
+            r#"<div class="alert alert-info" style="margin-bottom:0">{}<span>配置可选环境变量 <code>OPENMU_OPERATOR_KEY</code>（OpenMU 后台 <strong>Operator</strong> 角色密钥）后，可在这里直接推送全服金色公告、查询账号是否在线、封禁/解封离线账号及管理员重置密码。</span></div>"#,
+            icons::info(16)
+        ));
+    } else {
+        let mut server_opts = String::new();
+        if let Ok(st) = server_status {
+            for gs in &st.servers {
+                let _ = write!(server_opts, r#"<option value="{}">{} ({})</option>"#, gs.id, esc(&gs.name), if gs.is_online { "在线" } else { "停止" });
+            }
+        }
+        if server_opts.is_empty() {
+            server_opts.push_str(r#"<option value="0">Server 0</option>"#);
+        }
+        let online_html = match online_res {
+            Some(Ok(true)) => format!(r#"<span class="badge badge-green">{} 当前游戏中在线</span>"#, esc(online_query)),
+            Some(Ok(false)) => format!(r#"<span class="badge badge-gray">{} 当前离线</span>"#, esc(online_query)),
+            Some(Err(e)) => format!(r#"<span class="badge badge-red">{}</span>"#, esc(e)),
+            None => String::new(),
+        };
+        let _ = write!(
+            body,
+            r#"<div class="grid grid-2">
+  <form method="post" action="/admin/players/broadcast">
+    <input type="hidden" name="csrf" value="{}">
+    <div class="field"><label for="bc_srv">目标线路</label><select id="bc_srv" name="server_id">{server_opts}</select></div>
+    <div class="field"><label for="bc_msg">全服金色公告内容</label><input type="text" id="bc_msg" name="message" maxlength="120" required placeholder="例如：10 分钟后重启维护，请提前下线"></div>
+    <button type="submit" class="btn btn-primary btn-block">{}<span>推送全服公告</span></button>
+  </form>
+  <div style="display:grid;gap:14px">
+    <form method="get" action="/admin/players" class="inline-form">
+      <input type="text" name="online" value="{}" maxlength="10" placeholder="输入账号查在线状态" required>
+      <button type="submit" class="btn btn-sm">查询在线</button>
+      {online_html}
+    </form>
+    <form method="post" action="/admin/players/state" data-confirm-title="修改账号状态" data-confirm="确认更改该离线账号的状态（封禁/解封）？" data-confirm-label="确认修改">
+      <input type="hidden" name="csrf" value="{}">
+      <div class="form-row">
+        <div class="field" style="margin-bottom:0"><label for="st_login">账号</label><input type="text" id="st_login" name="login_name" maxlength="10" required placeholder="离线账号"></div>
+        <div class="field" style="margin-bottom:0"><label for="st_val">状态</label><select id="st_val" name="state"><option value="Normal">正常（解封）</option><option value="Banned">封禁</option><option value="TemporarilyBanned">临时封禁</option></select></div>
+      </div>
+      <div class="form-row" style="margin-top:8px;align-items:end">
+        <div class="field" style="margin-bottom:0"><label for="st_reason">原因（必填）</label><input type="text" id="st_reason" name="reason" maxlength="200" required placeholder="封禁或解封说明"></div>
+        <button type="submit" class="btn btn-danger">应用状态</button>
+      </div>
+    </form>
+    <form method="post" action="/admin/players/reset-password" data-confirm-title="管理员重置密码" data-confirm="确认重置该离线账号的游戏密码？" data-confirm-label="确认重置">
+      <input type="hidden" name="csrf" value="{}">
+      <div class="form-row" style="align-items:end">
+        <div class="field" style="margin-bottom:0"><label for="rp_login">账号</label><input type="text" id="rp_login" name="login_name" maxlength="10" required placeholder="离线账号"></div>
+        <div class="field" style="margin-bottom:0"><label for="rp_pwd">新密码</label><input type="password" id="rp_pwd" name="new_password" minlength="3" maxlength="20" required></div>
+        <button type="submit" class="btn">重置密码</button>
+      </div>
+    </form>
+  </div>
+</div>"#,
+            esc(ctx.csrf),
+            icons::send(14),
+            esc(online_query),
+            esc(ctx.csrf),
+            esc(ctx.csrf)
+        );
+    }
+    body.push_str("</section>");
+
+    // 角色查询
+    let _ = write!(
+        body,
+        r#"<section class="card">
+  <div class="card-head"><h2>{}<span>角色档案与装备查询</span></h2></div>
+  <form method="get" action="/admin/players" class="inline-form" style="margin-bottom:12px">
+    <input type="text" name="char" value="{}" placeholder="输入精确角色名">
+    <button type="submit" class="btn btn-primary btn-sm">{}<span>查询</span></button>
+  </form>"#,
+        icons::search(16),
+        esc(char_query),
+        icons::search(14)
+    );
+    match char_res {
+        Some(Ok(Some(ch))) => {
+            let enc = urlencoding::encode(&ch.name);
+            let _ = write!(
+                body,
+                r#"<div class="stat-card">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+    <div><strong>{}</strong> · {} · Lv.{} / 大师 {} / {} 转 · 战盟：{} · 穿戴 {} 件</div>
+    <a class="btn btn-sm" href="/characters/{enc}" target="_blank" rel="noopener">查看完整装备页</a>
+  </div>
+</div>"#,
+                esc(&ch.name),
+                esc(&class_name_zh(&ch.class_name)),
+                ch.level,
+                ch.master_level,
+                ch.resets,
+                esc(ch.guild_name.as_deref().unwrap_or("无")),
+                ch.equipped_items.len()
+            );
+        }
+        Some(Ok(None)) => body.push_str(r#"<div class="empty">未找到该角色。</div>"#),
+        Some(Err(e)) => { let _ = write!(body, r#"<div class="alert alert-err">{}<span>{}</span></div>"#, icons::alert_circle(16), esc(e)); }
+        None => {}
+    }
+    body.push_str("</section>");
+
+    // 全服 Top 30 巡检
+    body.push_str(&format!(r#"<section class="card"><div class="card-head"><h2>{}<span>全服角色 Top 30</span></h2></div>"#, icons::trophy(16)));
+    match ranking {
+        Ok(list) if !list.is_empty() => {
+            body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="adm-top-cap" class="table-wrapper"><table><caption id="adm-top-cap">全服排名前 30 角色巡检</caption><thead><tr><th>角色名</th><th>排名</th><th>职业</th><th>转生</th><th>大师</th><th>等级</th><th>战盟</th><th>档案</th></tr></thead><tbody>"#);
+            for r in list.iter().take(30) {
+                let enc = urlencoding::encode(&r.name);
+                let _ = write!(
+                    body,
+                    r#"<tr><th>{}</th><td data-label="排名">#{}</td><td data-label="职业">{}</td><td data-label="转生" class="mono">{}</td><td data-label="大师" class="mono">{}</td><td data-label="等级" class="mono">{}</td><td data-label="战盟">{}</td><td data-label="操作"><a class="btn btn-sm" href="/characters/{enc}" target="_blank" rel="noopener">查看</a></td></tr>"#,
+                    esc(&r.name),
+                    r.rank,
+                    esc(&class_name_zh(&r.class_name)),
+                    r.resets,
+                    r.master_level,
+                    r.level,
+                    esc(r.guild_name.as_deref().unwrap_or("-"))
+                );
+            }
+            body.push_str("</tbody></table></div>");
+        }
+        Ok(_) => body.push_str(r#"<div class="empty">暂无角色数据。</div>"#),
+        Err(e) => { let _ = write!(body, r#"<div class="alert alert-err">{}<span>{}</span></div>"#, icons::alert_circle(16), esc(e)); }
+    }
+    body.push_str("</section>");
+    admin_layout(ctx, &body)
+}
+
+// === Admin 6: Announcements & Dynamic Site Settings ===
+pub fn admin_announcements_page(
+    ctx: &AdminCtx<'_>,
+    announcements: &[AnnouncementRow],
+    ok: Option<&str>,
+    err: Option<&str>,
+) -> String {
+    let mut body = render_alert(ok, err);
+    let s = ctx.settings;
+
+    let _ = write!(
+        body,
+        r#"<div class="grid grid-2">
+  <section class="card">
+    <div class="card-head"><h2>{}<span>发布新公告</span></h2></div>
+    <form method="post" action="/admin/announcements/create">
+      <input type="hidden" name="csrf" value="{}">
+      <div class="form-row">
+        <div class="field" style="grid-column:span 2"><label for="ann_title">公告标题</label><input type="text" id="ann_title" name="title" maxlength="100" required placeholder="例如：周末双倍经验活动开启"></div>
+        <div class="field"><label for="ann_cat">分类</label><select id="ann_cat" name="category"><option value="notice">公告</option><option value="event">活动</option><option value="update">更新</option><option value="maintenance">维护</option></select></div>
+      </div>
+      <div class="field"><label for="ann_content">公告正文</label><textarea id="ann_content" name="content" rows="4" maxlength="2000" required placeholder="输入展示在首页的公告内容…"></textarea></div>
+      <div class="inline-form" style="margin-bottom:14px">
+        <label class="checkbox-line"><input type="checkbox" name="pinned" value="1"> 置顶显示</label>
+        <label class="checkbox-line"><input type="checkbox" name="enabled" value="1" checked> 立即发布</label>
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">发布公告</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <div class="card-head"><h2>{}<span>站点运行参数（即时生效，无需重启）</span></h2></div>
+    <form method="post" action="/admin/settings">
+      <input type="hidden" name="csrf" value="{}">
+      <div class="form-row">
+        <div class="field"><label for="st_title">站点标题</label><input type="text" id="st_title" name="site_title" value="{}" maxlength="60" required></div>
+        <div class="field"><label for="st_ver">客户端版本说明</label><input type="text" id="st_ver" name="client_version" value="{}" maxlength="60"></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label for="st_dom">对外游戏域名</label><input type="text" id="st_dom" name="game_domain" value="{}" maxlength="100" required></div>
+        <div class="field"><label for="st_port">对外游戏端口</label><input type="number" id="st_port" name="game_port" value="{}" min="1" max="65535" required></div>
+      </div>
+      <div class="field"><label for="st_dl">客户端下载地址（可选）</label><input type="url" id="st_dl" name="client_download_url" value="{}" placeholder="https://..."></div>
+      <div class="field"><label for="st_banner">首页顶部横幅提示（可选）</label><input type="text" id="st_banner" name="banner_notice" value="{}" maxlength="240" placeholder="留空则不显示顶部横幅"></div>
+      <div class="field"><label for="st_closed">关闭注册时提示语</label><input type="text" id="st_closed" name="register_closed_message" value="{}" maxlength="200"></div>
+      <div class="inline-form" style="margin-bottom:14px">
+        <label class="checkbox-line"><input type="checkbox" name="allow_registration" value="1"{}> 开放玩家自助注册</label>
+        <label class="checkbox-line"><input type="checkbox" name="allow_redeem" value="1"{}> 开放兑换码领取</label>
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">保存站点设置</button>
+    </form>
+  </section>
+</div>"#,
+        icons::megaphone(16),
+        esc(ctx.csrf),
+        icons::settings(16),
+        esc(ctx.csrf),
+        esc(&s.site_title),
+        esc(&s.client_version),
+        esc(&s.game_domain),
+        s.game_port,
+        esc(s.client_download_url.as_deref().unwrap_or("")),
+        esc(s.banner_notice.as_deref().unwrap_or("")),
+        esc(&s.register_closed_message),
+        if s.allow_registration { " checked" } else { "" },
+        if s.allow_redeem { " checked" } else { "" }
+    );
+
+    body.push_str(&format!(r#"<section class="card"><div class="card-head"><h2>{}<span>已发布公告列表</span></h2></div>"#, icons::scroll(16)));
+    if announcements.is_empty() {
+        body.push_str(r#"<div class="empty">还没有发布任何公告。</div>"#);
+    } else {
+        body.push_str(r#"<div class="ann-list">"#);
+        for a in announcements {
+            let mut pin_str = String::new();
+            if a.pinned == 1 { pin_str.push_str(r#"<span class="badge badge-gold">置顶</span>"#); }
+            let en_str = if a.enabled == 1 { r#"<span class="badge badge-green">展示中</span>"# } else { r#"<span class="badge badge-gray">已隐藏</span>"# };
+            let _ = write!(
+                body,
+                r#"<div class="ann-item{}">
+  <div class="ann-meta">{pin_str}{}{en_str}<span class="mono">{}</span></div>
+  <div class="ann-title">{}</div>
+  <p class="ann-content" style="margin-bottom:10px">{}</p>
+  <details style="margin-bottom:8px">
+    <summary class="btn btn-sm" style="display:inline-flex">编辑内容</summary>
+    <form method="post" action="/admin/announcements/{}/update" style="margin-top:10px">
+      <input type="hidden" name="csrf" value="{}">
+      <div class="form-row">
+        <div class="field"><label>标题</label><input type="text" name="title" value="{}" maxlength="100" required></div>
+        <div class="field"><label>分类</label><select name="category">
+          <option value="notice"{}>公告</option>
+          <option value="event"{}>活动</option>
+          <option value="update"{}>更新</option>
+          <option value="maintenance"{}>维护</option>
+        </select></div>
+      </div>
+      <div class="field"><label>正文</label><textarea name="content" rows="3" maxlength="2000" required>{}</textarea></div>
+      <div class="inline-form">
+        <label class="checkbox-line"><input type="checkbox" name="pinned" value="1"{}> 置顶</label>
+        <label class="checkbox-line"><input type="checkbox" name="enabled" value="1"{}> 展示</label>
+        <button type="submit" class="btn btn-sm btn-primary">保存修改</button>
+      </div>
+    </form>
+  </details>
+  <form method="post" action="/admin/announcements/{}/delete" style="display:inline" data-confirm-title="删除公告" data-confirm="确认删除公告《{}》？" data-confirm-label="删除">
+    <input type="hidden" name="csrf" value="{}">
+    <button type="submit" class="btn btn-sm btn-danger">删除</button>
+  </form>
+</div>"#,
+                if a.pinned == 1 { " pinned" } else { "" },
+                ann_category_badge(&a.category),
+                esc(&format_utc_to_beijing(&a.created_at)),
+                esc(&a.title),
+                esc(&a.content),
+                a.id,
+                esc(ctx.csrf),
+                esc(&a.title),
+                if a.category == "notice" { " selected" } else { "" },
+                if a.category == "event" { " selected" } else { "" },
+                if a.category == "update" { " selected" } else { "" },
+                if a.category == "maintenance" { " selected" } else { "" },
+                esc(&a.content),
+                if a.pinned == 1 { " checked" } else { "" },
+                if a.enabled == 1 { " checked" } else { "" },
+                a.id,
+                esc(&a.title),
+                esc(ctx.csrf)
+            );
+        }
+        body.push_str("</div>");
+    }
+    body.push_str("</section>");
+    admin_layout(ctx, &body)
+}
+
+// === Admin 7: Audit Logs ===
+pub fn admin_audit_page(ctx: &AdminCtx<'_>, logs: &[AuditLogRow], search: &str) -> String {
+    let mut body = format!(
+        r#"<section class="card">
+  <div class="card-head"><h2>{}<span>管理员操作审计日志（最近 300 条）</span></h2></div>
+  <form method="get" action="/admin/audit" class="inline-form" style="margin-bottom:12px">
+    <input type="text" name="q" value="{}" placeholder="搜索操作类型 / 对象 / IP / 详情">
+    <button type="submit" class="btn btn-sm btn-primary">{}<span>查询</span></button>
+    <a href="/admin/audit" class="btn btn-sm">重置</a>
+  </form>"#,
+        icons::history(16),
+        esc(search),
+        icons::search(14)
+    );
+    if logs.is_empty() {
+        body.push_str(r#"<div class="empty">暂无操作审计日志。</div>"#);
+    } else {
+        body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="audit-cap" class="table-wrapper"><table><caption id="audit-cap">后台关键操作不可抵赖审计记录</caption><thead><tr><th>操作类型</th><th>对象</th><th>详情</th><th>来源 IP</th><th>时间（北京时间）</th></tr></thead><tbody>"#);
+        for a in logs {
+            let _ = write!(
+                body,
+                r#"<tr><th>{}</th><td data-label="对象">{}</td><td data-label="详情" style="max-width:340px;word-break:break-word">{}</td><td data-label="IP" class="mono">{}</td><td data-label="时间" class="mono">{}</td></tr>"#,
+                esc(&a.action),
+                esc(&a.target),
+                esc(&a.detail),
+                esc(&a.ip),
+                esc(&format_utc_to_beijing(&a.created_at))
+            );
+        }
+        body.push_str("</tbody></table></div>");
+    }
+    body.push_str("</section>");
+    admin_layout(ctx, &body)
+}
+
+fn rank_class(rank: i32) -> &'static str {
+    match rank {
+        1 => "rank-1",
+        2 => "rank-2",
+        3 => "rank-3",
+        _ => "",
+    }
+}
+
+fn status_badge_html(status: &str) -> String {
+    let cls = match status {
+        "succeeded" => "badge-green",
+        "pending" | "uncertain" => "badge-amber",
+        "failed" => "badge-red",
+        _ => "badge-gray",
+    };
+    format!(r#"<span class="badge {cls}">{}</span>"#, redeem_status_label(status))
+}

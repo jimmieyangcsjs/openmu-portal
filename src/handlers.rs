@@ -1,0 +1,1854 @@
+use axum::extract::{ConnectInfo, Form, Path, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::Json;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use uuid::Uuid;
+
+use crate::config::Config;
+use crate::db::{CodeFilter, CreateBatchParams, Db, EffectiveSettings};
+use crate::openmu::{
+    GrantOutcome, LoginOutcome, OpenMuClient, PasswordChangeOutcome, RegisterOutcome, WebsiteAccount,
+};
+use crate::security::{
+    constant_time_str_eq, new_random_hex, now_unix, sign_token, validate_email, validate_login_name,
+    validate_password, verify_token, AdminSession, CaptchaStore, PlayerSession, RateLimiter,
+};
+use crate::views::{self, captcha_data_uri, AdminCtx, LayoutCtx};
+
+const PLAYER_COOKIE: &str = "mu_portal_session";
+const ADMIN_COOKIE: &str = "mu_portal_admin";
+const STYLE_CSS: &str = include_str!("../static/style.css");
+const APP_JS: &str = include_str!("../static/app.js");
+
+pub struct AppState {
+    pub cfg: Config,
+    pub db: Db,
+    pub openmu: OpenMuClient,
+    pub limiter: RateLimiter,
+    pub captcha: CaptchaStore,
+    pub account_cache: Mutex<HashMap<String, (WebsiteAccount, Instant)>>,
+    pub generated_cache: Mutex<HashMap<String, (Vec<String>, Instant)>>,
+}
+
+impl AppState {
+    pub fn store_account_snapshot(&self, login: &str, acc: WebsiteAccount) {
+        let mut map = self.account_cache.lock().expect("account cache poisoned");
+        let now = Instant::now();
+        if map.len() > 2_000 {
+            map.retain(|_, (_, exp)| *exp > now);
+        }
+        let ttl = Duration::from_secs((self.cfg.session_ttl_hours as u64).saturating_mul(3600));
+        map.insert(login.to_ascii_lowercase(), (acc, now + ttl));
+    }
+
+    pub fn get_account_snapshot(&self, login: &str) -> Option<WebsiteAccount> {
+        let mut map = self.account_cache.lock().expect("account cache poisoned");
+        let key = login.to_ascii_lowercase();
+        if let Some((acc, exp)) = map.get(&key) {
+            if *exp > Instant::now() {
+                return Some(acc.clone());
+            }
+            map.remove(&key);
+        }
+        None
+    }
+
+    pub fn clear_account_snapshot(&self, login: &str) {
+        let mut map = self.account_cache.lock().expect("account cache poisoned");
+        map.remove(&login.to_ascii_lowercase());
+    }
+
+    fn store_generated(&self, codes: Vec<String>) -> String {
+        let key = new_random_hex(12);
+        let mut map = self.generated_cache.lock().expect("generated cache poisoned");
+        let now = Instant::now();
+        map.retain(|_, (_, exp)| *exp > now);
+        map.insert(key.clone(), (codes, now + Duration::from_secs(600)));
+        key
+    }
+
+    fn take_generated(&self, key: &str) -> Option<Vec<String>> {
+        let mut map = self.generated_cache.lock().expect("generated cache poisoned");
+        map.remove(key).and_then(|(v, exp)| (exp > Instant::now()).then_some(v))
+    }
+}
+
+pub async fn healthz() -> impl IntoResponse {
+    (StatusCode::OK, "ok")
+}
+
+pub async fn static_css() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        STYLE_CSS,
+    )
+}
+
+pub async fn static_js() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/javascript; charset=utf-8"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        APP_JS,
+    )
+}
+
+#[derive(Serialize)]
+pub struct CaptchaJson {
+    id: String,
+    svg_data_uri: String,
+}
+
+pub async fn captcha_json(State(state): State<Arc<AppState>>) -> Json<CaptchaJson> {
+    let (id, svg) = state.captcha.create();
+    Json(CaptchaJson {
+        id,
+        svg_data_uri: captcha_data_uri(&svg),
+    })
+}
+
+fn read_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(s) = val.to_str() else { continue };
+        for pair in s.split(';') {
+            let trimmed = pair.trim();
+            if let Some((k, v)) = trimmed.split_once('=') {
+                if k.trim() == name {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn set_cookie_header(name: &str, value: &str, max_age_secs: i64, secure: bool) -> HeaderValue {
+    let sec = if secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{name}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}{sec}"
+    ))
+    .expect("valid cookie header")
+}
+
+fn clear_cookie_header(name: &str, secure: bool) -> HeaderValue {
+    set_cookie_header(name, "", 0, secure)
+}
+
+fn get_player_session(state: &AppState, headers: &HeaderMap) -> Option<PlayerSession> {
+    let raw = read_cookie(headers, PLAYER_COOKIE)?;
+    let sess: PlayerSession = verify_token(&state.cfg.session_secret, &raw)?;
+    if sess.exp <= now_unix() {
+        return None;
+    }
+    Some(sess)
+}
+
+fn get_admin_session(state: &AppState, headers: &HeaderMap) -> Option<AdminSession> {
+    let raw = read_cookie(headers, ADMIN_COOKIE)?;
+    let sess: AdminSession = verify_token(&state.cfg.session_secret, &raw)?;
+    if sess.exp <= now_unix() {
+        return None;
+    }
+    Some(sess)
+}
+
+fn client_ip(state: &AppState, headers: &HeaderMap, addr: SocketAddr) -> String {
+    if state.cfg.trust_proxy {
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ip.to_string();
+        }
+        if let Some(ip) = headers
+            .get("x-real-ip")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return ip.to_string();
+        }
+    }
+    addr.ip().to_string()
+}
+
+fn safe_next(next: &str) -> &str {
+    if next.starts_with('/') && !next.starts_with("//") && !next.contains('\\') {
+        next
+    } else {
+        "/account"
+    }
+}
+
+fn redirect_with_msg(path: &str, key: &str, msg: &str) -> Response {
+    let sep = if path.contains('?') { '&' } else { '?' };
+    let target = format!("{path}{sep}{key}={}", urlencoding::encode(msg));
+    Redirect::to(&target).into_response()
+}
+
+fn make_ctx<'a>(
+    settings: &'a EffectiveSettings,
+    active: &'a str,
+    title: &'a str,
+    sess: Option<&'a PlayerSession>,
+) -> LayoutCtx<'a> {
+    LayoutCtx {
+        settings,
+        active,
+        player_login: sess.map(|s| s.login_name.as_str()),
+        player_csrf: sess.map(|s| s.csrf.as_str()),
+        title,
+    }
+}
+
+fn make_admin_ctx<'a>(
+    state: &AppState,
+    settings: &'a EffectiveSettings,
+    active: &'a str,
+    title: &'a str,
+    csrf: &'a str,
+    uncertain_count: i64,
+) -> AdminCtx<'a> {
+    AdminCtx {
+        settings,
+        active,
+        title,
+        csrf,
+        uncertain_count,
+        has_cashshop_key: state.openmu.has_cashshop_balance_key(),
+        has_operator_key: state.openmu.has_operator_key(),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct FlashQuery {
+    pub ok: Option<String>,
+    pub err: Option<String>,
+    pub next: Option<String>,
+}
+
+// === 玩家前台 ===
+
+pub async fn home(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Html<String> {
+    let sess = get_player_session(&state, &headers);
+    let settings = state.db.get_effective_settings(&state.cfg).await;
+    let ctx = make_ctx(&settings, "home", "首页", sess.as_ref());
+    let (status_res, events_res, announcements) = tokio::join!(
+        state.openmu.status(),
+        state.openmu.events(),
+        state.db.list_public_announcements(10)
+    );
+    Html(views::home_page(
+        &ctx,
+        status_res.as_ref().map_err(|s| s.as_str()),
+        events_res.as_deref().map_err(|s| s.as_str()),
+        &announcements.unwrap_or_default(),
+    ))
+}
+
+pub async fn register_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<FlashQuery>,
+) -> Html<String> {
+    let sess = get_player_session(&state, &headers);
+    let settings = state.db.get_effective_settings(&state.cfg).await;
+    let ctx = make_ctx(&settings, "register", "注册账号", sess.as_ref());
+    let (cid, svg) = state.captcha.create();
+    Html(views::register_page(
+        &ctx,
+        &cid,
+        &svg,
+        q.ok.as_deref(),
+        q.err.as_deref(),
+        "",
+        "",
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct RegisterForm {
+    pub login_name: String,
+    pub password: String,
+    pub confirm_password: String,
+    #[serde(default)]
+    pub email: String,
+    pub captcha_id: String,
+    pub captcha_code: String,
+}
+
+pub async fn register_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<RegisterForm>,
+) -> Response {
+    let sess = get_player_session(&state, &headers);
+    let settings = state.db.get_effective_settings(&state.cfg).await;
+    let ctx = make_ctx(&settings, "register", "注册账号", sess.as_ref());
+    let render_err = |msg: &str| {
+        let (cid, svg) = state.captcha.create();
+        Html(views::register_page(
+            &ctx,
+            &cid,
+            &svg,
+            None,
+            Some(msg),
+            form.login_name.trim(),
+            form.email.trim(),
+        ))
+        .into_response()
+    };
+
+    if !settings.allow_registration {
+        return render_err(&settings.register_closed_message);
+    }
+
+    let ip = client_ip(&state, &headers, addr);
+    if !state.limiter.allow(&format!("reg:{ip}"), 8, Duration::from_secs(600)) {
+        return render_err("注册操作过于频繁，请 10 分钟后再试。");
+    }
+
+    if !state.captcha.verify_and_consume(&form.captcha_id, &form.captcha_code) {
+        return render_err("验证码错误或已过期，请重新输入。");
+    }
+
+    let login = form.login_name.trim();
+    if let Err(e) = validate_login_name(login) {
+        return render_err(e);
+    }
+    if let Err(e) = validate_password(&form.password) {
+        return render_err(e);
+    }
+    if form.password != form.confirm_password {
+        return render_err("两次输入的密码不一致。");
+    }
+    if let Err(e) = validate_email(&form.email) {
+        return render_err(e);
+    }
+
+    match state.openmu.register(login, &form.password, Some(&form.email)).await {
+        RegisterOutcome::Created => redirect_with_msg("/login", "ok", "注册成功！请使用新账号登录。"),
+        RegisterOutcome::Conflict => render_err("该游戏账号已被注册，请换一个账号名。"),
+        RegisterOutcome::Invalid(m) => render_err(&m),
+        RegisterOutcome::Error(m) => render_err(&m),
+    }
+}
+
+pub async fn login_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<FlashQuery>,
+) -> Response {
+    if get_player_session(&state, &headers).is_some() {
+        return Redirect::to("/account").into_response();
+    }
+    let settings = state.db.get_effective_settings(&state.cfg).await;
+    let ctx = make_ctx(&settings, "login", "登录", None);
+    let (cid, svg) = state.captcha.create();
+    let next = safe_next(q.next.as_deref().unwrap_or("/account"));
+    Html(views::login_page(
+        &ctx,
+        &cid,
+        &svg,
+        q.ok.as_deref(),
+        q.err.as_deref(),
+        "",
+        next,
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct LoginForm {
+    pub login_name: String,
+    pub password: String,
+    #[serde(default)]
+    pub next: String,
+    pub captcha_id: String,
+    pub captcha_code: String,
+}
+
+pub async fn login_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<LoginForm>,
+) -> Response {
+    let settings = state.db.get_effective_settings(&state.cfg).await;
+    let ctx = make_ctx(&settings, "login", "登录", None);
+    let next = safe_next(&form.next).to_string();
+    let render_err = |msg: &str| {
+        let (cid, svg) = state.captcha.create();
+        Html(views::login_page(
+            &ctx,
+            &cid,
+            &svg,
+            None,
+            Some(msg),
+            form.login_name.trim(),
+            &next,
+        ))
+        .into_response()
+    };
+
+    let ip = client_ip(&state, &headers, addr);
+    if !state.limiter.allow(&format!("login:{ip}"), 20, Duration::from_secs(300)) {
+        return render_err("登录尝试过于频繁，请稍后再试。");
+    }
+
+    if !state.captcha.verify_and_consume(&form.captcha_id, &form.captcha_code) {
+        return render_err("验证码错误或已过期，请重新输入。");
+    }
+
+    let login = form.login_name.trim();
+    if login.is_empty() || form.password.is_empty() {
+        return render_err("请输入游戏账号和密码。");
+    }
+
+    match state.openmu.login(login, &form.password).await {
+        LoginOutcome::Succeeded(acc) => {
+            let real_login = acc.login_name.clone();
+            state.store_account_snapshot(&real_login, acc);
+            let ttl = state.cfg.session_ttl_hours * 3600;
+            let session = PlayerSession {
+                login_name: real_login,
+                csrf: new_random_hex(16),
+                exp: now_unix() + ttl,
+            };
+            let token = match sign_token(&state.cfg.session_secret, &session) {
+                Ok(t) => t,
+                Err(_) => return render_err("创建会话失败，请稍后重试。"),
+            };
+            let mut resp = Redirect::to(&next).into_response();
+            resp.headers_mut().append(
+                header::SET_COOKIE,
+                set_cookie_header(PLAYER_COOKIE, &token, ttl, state.cfg.cookie_secure),
+            );
+            resp
+        }
+        LoginOutcome::InvalidCredentials => render_err("账号不存在或密码错误。"),
+        LoginOutcome::LockedOut(secs) => match secs {
+            Some(s) => render_err(&format!("密码错误次数过多，账号已临时锁定，请 {s} 秒后再试。")),
+            None => render_err("密码错误次数过多，账号已临时锁定，请稍后再试。"),
+        },
+        LoginOutcome::Error(m) => render_err(&m),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CsrfForm {
+    pub csrf: String,
+}
+
+pub async fn logout_post(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    if let Some(sess) = get_player_session(&state, &headers) {
+        if constant_time_str_eq(&sess.csrf, &form.csrf) {
+            state.clear_account_snapshot(&sess.login_name);
+        } else {
+            return redirect_with_msg("/account", "err", "请求校验失败，请刷新页面重试。");
+        }
+    }
+    let mut resp = Redirect::to("/").into_response();
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        clear_cookie_header(PLAYER_COOKIE, state.cfg.cookie_secure),
+    );
+    resp
+}
+
+pub async fn account_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<FlashQuery>,
+) -> Response {
+    let Some(sess) = get_player_session(&state, &headers) else {
+        return Redirect::to("/login?next=/account").into_response();
+    };
+    let settings = state.db.get_effective_settings(&state.cfg).await;
+    let snapshot = state.get_account_snapshot(&sess.login_name);
+    let (cash_shop_res, logs_res) = tokio::join!(
+        state.openmu.cash_shop_summary(&sess.login_name),
+        state.db.list_logs_for_player(&sess.login_name, 50)
+    );
+    let cash_shop = cash_shop_res.ok().flatten();
+    let logs = logs_res.unwrap_or_default();
+
+    let ctx = make_ctx(&settings, "account", "个人中心", Some(&sess));
+    Html(views::account_page(
+        &ctx,
+        &sess.csrf,
+        &sess.login_name,
+        snapshot.as_ref(),
+        cash_shop.as_ref(),
+        state.openmu.has_cashshop_balance_key(),
+        &logs,
+        q.ok.as_deref(),
+        q.err.as_deref(),
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct PasswordChangeForm {
+    pub csrf: String,
+    pub current_password: String,
+    pub new_password: String,
+    pub confirm_password: String,
+}
+
+pub async fn account_password_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<PasswordChangeForm>,
+) -> Response {
+    let Some(sess) = get_player_session(&state, &headers) else {
+        return Redirect::to("/login?next=/account").into_response();
+    };
+    if !constant_time_str_eq(&sess.csrf, &form.csrf) {
+        return redirect_with_msg("/account", "err", "请求校验失败，请刷新页面后重试。");
+    }
+    let ip = client_ip(&state, &headers, addr);
+    if !state.limiter.allow(&format!("pwd:{ip}"), 10, Duration::from_secs(300)) {
+        return redirect_with_msg("/account", "err", "修改密码过于频繁，请稍后再试。");
+    }
+    if form.new_password != form.confirm_password {
+        return redirect_with_msg("/account", "err", "两次输入的新密码不一致。");
+    }
+    if let Err(e) = validate_password(&form.new_password) {
+        return redirect_with_msg("/account", "err", e);
+    }
+
+    match state
+        .openmu
+        .change_password(&sess.login_name, &form.current_password, &form.new_password)
+        .await
+    {
+        PasswordChangeOutcome::Changed => {
+            redirect_with_msg("/account", "ok", "密码修改成功！下次登录游戏请使用新密码。")
+        }
+        PasswordChangeOutcome::AccountOnline => {
+            redirect_with_msg("/account", "err", "您的账号当前正在游戏中，请先退出游戏再修改密码。")
+        }
+        PasswordChangeOutcome::OfflineLeveling => {
+            redirect_with_msg("/account", "err", "您的角色正在离线挂机中，请先结束离线挂机再修改密码。")
+        }
+        PasswordChangeOutcome::InvalidCredentials => {
+            redirect_with_msg("/account", "err", "当前密码不正确。")
+        }
+        PasswordChangeOutcome::LockedOut(s) => {
+            let msg = match s {
+                Some(sec) => format!("尝试次数过多，请 {sec} 秒后再试。"),
+                None => "尝试次数过多，请稍后再试。".to_string(),
+            };
+            redirect_with_msg("/account", "err", &msg)
+        }
+        PasswordChangeOutcome::Invalid(m) => redirect_with_msg("/account", "err", &m),
+        PasswordChangeOutcome::Unavailable => {
+            redirect_with_msg("/account", "err", "游戏服务器暂时无法校验在线状态，请稍后再试。")
+        }
+        PasswordChangeOutcome::Error(m) => redirect_with_msg("/account", "err", &m),
+    }
+}
+
+pub async fn redeem_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<FlashQuery>,
+) -> Html<String> {
+    let sess = get_player_session(&state, &headers);
+    let settings = state.db.get_effective_settings(&state.cfg).await;
+    let ctx = make_ctx(&settings, "redeem", "兑换码中心", sess.as_ref());
+    Html(views::redeem_page(
+        &ctx,
+        sess.as_ref().map(|s| s.csrf.as_str()),
+        q.ok.as_deref(),
+        q.err.as_deref(),
+    ))
+}
+
+#[derive(Deserialize)]
+pub struct RedeemForm {
+    pub csrf: String,
+    pub code: String,
+    #[serde(default)]
+    pub from: String,
+}
+
+pub async fn redeem_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<RedeemForm>,
+) -> Response {
+    let back = if form.from == "account" { "/account" } else { "/redeem" };
+    let Some(sess) = get_player_session(&state, &headers) else {
+        return Redirect::to("/login?next=/redeem").into_response();
+    };
+    if !constant_time_str_eq(&sess.csrf, &form.csrf) {
+        return redirect_with_msg(back, "err", "请求校验失败，请刷新页面后重试。");
+    }
+    let settings = state.db.get_effective_settings(&state.cfg).await;
+    if !settings.allow_redeem {
+        return redirect_with_msg(back, "err", "管理员暂时关闭了兑换码功能，请稍后再试。");
+    }
+    let ip = client_ip(&state, &headers, addr);
+    if !state.limiter.allow(&format!("rdm:{ip}:{}", sess.login_name), 15, Duration::from_secs(300)) {
+        return redirect_with_msg(back, "err", "兑换操作过于频繁，请 5 分钟后再试。");
+    }
+
+    let reservation = match state.db.reserve_redeem(&form.code, &sess.login_name).await {
+        Ok(r) => r,
+        Err(e) => return redirect_with_msg(back, "err", &e.to_string()),
+    };
+
+    let reason = if reservation.note.is_empty() {
+        format!("兑换码 {}", reservation.code_text)
+    } else {
+        format!("兑换码 {} ({})", reservation.code_text, reservation.note)
+    };
+
+    match state
+        .openmu
+        .grant_coins(
+            &sess.login_name,
+            &reservation.coin_type,
+            reservation.amount,
+            &reason,
+            &reservation.reference,
+        )
+        .await
+    {
+        GrantOutcome::Granted(gid) | GrantOutcome::AlreadyGranted(gid) => {
+            let _ = state.db.mark_redeem_succeeded(reservation.log_id, gid.as_deref()).await;
+            let msg = format!(
+                "兑换成功！已发放 +{} {}，下次打开游戏内商城（按 X 键）自动到账。",
+                reservation.amount,
+                crate::i18n::coin_type_label(&reservation.coin_type)
+            );
+            redirect_with_msg(back, "ok", &msg)
+        }
+        GrantOutcome::Rejected(err_msg) => {
+            let _ = state
+                .db
+                .rollback_redeem_failed(reservation.log_id, Some(reservation.code_id), &err_msg)
+                .await;
+            redirect_with_msg(back, "err", &format!("兑换失败：{err_msg}"))
+        }
+        GrantOutcome::Uncertain(err_msg) => {
+            let _ = state.db.mark_redeem_uncertain(reservation.log_id, &err_msg).await;
+            redirect_with_msg(
+                back,
+                "err",
+                "与游戏服务器通信超时，该笔兑换已登记为“待核对”，请勿重复操作，稍后联系服主在后台核对重试。",
+            )
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct RankingQuery {
+    pub tab: Option<String>,
+    pub class: Option<u8>,
+    #[serde(rename = "type")]
+    pub mg_type: Option<String>,
+    pub days: Option<i32>,
+}
+
+pub async fn ranking_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<RankingQuery>,
+) -> Html<String> {
+    let sess = get_player_session(&state, &headers);
+    let settings = state.db.get_effective_settings(&state.cfg).await;
+    let ctx = make_ctx(&settings, "ranking", "排行榜", sess.as_ref());
+    let tab = q.tab.as_deref().unwrap_or("level");
+    let mg_days = q.days.filter(|d| *d > 0);
+
+    if tab == "minigame" {
+        let mg = state
+            .openmu
+            .minigame_ranking(q.mg_type.as_deref(), mg_days)
+            .await;
+        let empty_chars: Vec<crate::openmu::RankingEntry> = Vec::new();
+        Html(views::ranking_page(
+            &ctx,
+            "minigame",
+            None,
+            Ok(&empty_chars),
+            q.mg_type.as_deref(),
+            mg_days,
+            mg.as_ref().map_err(|s| s.as_str()),
+        ))
+    } else {
+        let chars = state.openmu.ranking(100, q.class).await;
+        let empty_mg = crate::openmu::MiniGameRanking {
+            mini_game_type: None,
+            available_types: vec![],
+            days: None,
+            entries: vec![],
+        };
+        Html(views::ranking_page(
+            &ctx,
+            "level",
+            q.class,
+            chars.as_deref().map_err(|s| s.as_str()),
+            None,
+            None,
+            Ok(&empty_mg),
+        ))
+    }
+}
+
+pub async fn character_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Html<String> {
+    let sess = get_player_session(&state, &headers);
+    let settings = state.db.get_effective_settings(&state.cfg).await;
+    let title = format!("角色档案 - {name}");
+    let ctx = make_ctx(&settings, "ranking", &title, sess.as_ref());
+    let res = state.openmu.character(&name).await;
+    Html(views::character_page(
+        &ctx,
+        &name,
+        res.as_ref().map(|o| o.as_ref()).map_err(|s| s.as_str()),
+    ))
+}
+
+pub async fn events_get(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Html<String> {
+    let sess = get_player_session(&state, &headers);
+    let settings = state.db.get_effective_settings(&state.cfg).await;
+    let ctx = make_ctx(&settings, "events", "活动预告", sess.as_ref());
+    let res = state.openmu.events().await;
+    Html(views::events_page(&ctx, res.as_deref().map_err(|s| s.as_str())))
+}
+
+// === 管理员后台 ===
+
+pub async fn admin_login_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<FlashQuery>,
+) -> Response {
+    if get_admin_session(&state, &headers).is_some() {
+        return Redirect::to("/admin").into_response();
+    }
+    let settings = state.db.get_effective_settings(&state.cfg).await;
+    let ctx = make_ctx(&settings, "admin", "管理后台登录", None);
+    Html(views::admin_login_page(&ctx, q.err.as_deref())).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct AdminLoginForm {
+    pub password: String,
+}
+
+pub async fn admin_login_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<AdminLoginForm>,
+) -> Response {
+    let ip = client_ip(&state, &headers, addr);
+    if !state.limiter.allow(&format!("adm:{ip}"), 8, Duration::from_secs(600)) {
+        state.db.log_audit("后台登录拦截", "管理后台", "尝试过于频繁", &ip).await;
+        return redirect_with_msg("/admin/login", "err", "密码错误次数过多，请 10 分钟后再试。");
+    }
+    if !constant_time_str_eq(&form.password, &state.cfg.admin_password) {
+        state.db.log_audit("后台登录失败", "管理后台", "密码错误", &ip).await;
+        return redirect_with_msg("/admin/login", "err", "管理员密码错误。");
+    }
+    let ttl = 8 * 3600;
+    let sess = AdminSession {
+        csrf: new_random_hex(16),
+        exp: now_unix() + ttl,
+    };
+    let Ok(token) = sign_token(&state.cfg.session_secret, &sess) else {
+        return redirect_with_msg("/admin/login", "err", "创建后台会话失败。");
+    };
+    state.db.log_audit("管理员登录", "管理后台", "登录成功", &ip).await;
+    let mut resp = Redirect::to("/admin").into_response();
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        set_cookie_header(ADMIN_COOKIE, &token, ttl, state.cfg.cookie_secure),
+    );
+    resp
+}
+
+pub async fn admin_logout_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let ip = client_ip(&state, &headers, addr);
+    if let Some(sess) = get_admin_session(&state, &headers) {
+        if !constant_time_str_eq(&sess.csrf, &form.csrf) {
+            return redirect_with_msg("/admin", "err", "请求校验失败。");
+        }
+        state.db.log_audit("管理员登出", "管理后台", "主动退出登录", &ip).await;
+    }
+    let mut resp = Redirect::to("/").into_response();
+    resp.headers_mut().append(
+        header::SET_COOKIE,
+        clear_cookie_header(ADMIN_COOKIE, state.cfg.cookie_secure),
+    );
+    resp
+}
+
+// 1. 数据总览
+pub async fn admin_overview_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<FlashQuery>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    let (settings, stats_res, trend, server_status, recent_logs, recent_audit) = tokio::join!(
+        state.db.get_effective_settings(&state.cfg),
+        state.db.get_stats(),
+        state.db.daily_redemption_trend(7),
+        state.openmu.status(),
+        state.db.list_logs_filtered("", "", 8),
+        state.db.list_audit_logs("", 8)
+    );
+    let stats = stats_res.unwrap_or_default();
+    let ctx = make_admin_ctx(&state, &settings, "overview", "数据总览", &admin_sess.csrf, stats.uncertain_logs);
+    Html(views::admin_overview_page(
+        &ctx,
+        &stats,
+        &trend,
+        server_status.as_ref().map_err(|s| s.as_str()),
+        &recent_logs.unwrap_or_default(),
+        &recent_audit.unwrap_or_default(),
+        q.ok.as_deref(),
+        q.err.as_deref(),
+    ))
+    .into_response()
+}
+
+// 2. 兑换码管理
+#[derive(Deserialize, Default)]
+pub struct AdminCodesQuery {
+    pub q: Option<String>,
+    pub status: Option<String>,
+    pub coin: Option<String>,
+    pub note: Option<String>,
+    pub gen: Option<String>,
+    pub ok: Option<String>,
+    pub err: Option<String>,
+}
+
+pub async fn admin_codes_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<AdminCodesQuery>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    let filter = CodeFilter {
+        search: q.q.as_deref().unwrap_or(""),
+        status: q.status.as_deref().unwrap_or(""),
+        coin_type: q.coin.as_deref().unwrap_or(""),
+        note: q.note.as_deref().unwrap_or(""),
+    };
+    let (settings, stats_res, codes_res, notes_res) = tokio::join!(
+        state.db.get_effective_settings(&state.cfg),
+        state.db.get_stats(),
+        state.db.list_codes_filtered(&filter, 300),
+        state.db.list_distinct_notes()
+    );
+    let stats = stats_res.unwrap_or_default();
+    let generated = q.gen.as_deref().and_then(|k| state.take_generated(k));
+    let ctx = make_admin_ctx(&state, &settings, "codes", "兑换码管理", &admin_sess.csrf, stats.uncertain_logs);
+    Html(views::admin_codes_page(
+        &ctx,
+        &codes_res.unwrap_or_default(),
+        &notes_res.unwrap_or_default(),
+        &filter,
+        generated.as_deref(),
+        q.ok.as_deref(),
+        q.err.as_deref(),
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct GenerateCodesForm {
+    pub csrf: String,
+    pub coin_type: String,
+    pub amount: i32,
+    pub quantity: usize,
+    pub max_uses: i64,
+    #[serde(default)]
+    pub prefix: String,
+    #[serde(default)]
+    pub expires_days: i64,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub per_account_once: Option<String>,
+}
+
+pub async fn admin_generate_codes_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<GenerateCodesForm>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg("/admin/codes", "err", "请求校验失败，请刷新页面重试。");
+    }
+    if !matches!(form.coin_type.as_str(), "WCoinC" | "WCoinP" | "GoblinPoints") {
+        return redirect_with_msg("/admin/codes", "err", "不支持的币种。");
+    }
+    if form.amount <= 0 || form.amount > 10_000_000 {
+        return redirect_with_msg("/admin/codes", "err", "单次奖励数量必须在 1～10000000 之间。");
+    }
+    if form.quantity == 0 || form.quantity > 500 {
+        return redirect_with_msg("/admin/codes", "err", "单次生成数量必须在 1～500 之间。");
+    }
+    if form.max_uses <= 0 || form.max_uses > 100_000 {
+        return redirect_with_msg("/admin/codes", "err", "每码可用次数必须在 1～100000 之间。");
+    }
+    let clean_prefix: String = form
+        .prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(10)
+        .collect();
+    let coin_type = form.coin_type.clone();
+    let amount = form.amount;
+    let note_clean: String = form.note.trim().chars().take(100).collect();
+    let ip = client_ip(&state, &headers, addr);
+
+    let params = CreateBatchParams {
+        coin_type: form.coin_type,
+        amount: form.amount,
+        quantity: form.quantity,
+        max_uses: form.max_uses,
+        per_account_once: form.per_account_once.is_some(),
+        prefix: clean_prefix,
+        expires_days: (form.expires_days > 0).then_some(form.expires_days.clamp(1, 3650)),
+        note: note_clean.clone(),
+    };
+
+    match state.db.create_codes_batch(params).await {
+        Ok(codes) => {
+            let count = codes.len();
+            state
+                .db
+                .log_audit(
+                    "批量生成兑换码",
+                    &format!("{count} 个 {coin_type}"),
+                    &format!("单次面额 {amount}，备注：{}", if note_clean.is_empty() { "-" } else { &note_clean }),
+                    &ip,
+                )
+                .await;
+            let gen_key = state.store_generated(codes);
+            let msg = format!("成功生成 {count} 个兑换码。");
+            Redirect::to(&format!(
+                "/admin/codes?gen={gen_key}&ok={}",
+                urlencoding::encode(&msg)
+            ))
+            .into_response()
+        }
+        Err(e) => redirect_with_msg("/admin/codes", "err", &e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct BatchCodesForm {
+    pub csrf: String,
+    pub ids: String,
+    pub action: String,
+}
+
+pub async fn admin_batch_codes_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<BatchCodesForm>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg("/admin/codes", "err", "请求校验失败。");
+    }
+    let ids: Vec<i64> = form
+        .ids
+        .split(',')
+        .filter_map(|s| s.trim().parse::<i64>().ok())
+        .filter(|id| *id > 0)
+        .take(500)
+        .collect();
+    if ids.is_empty() {
+        return redirect_with_msg("/admin/codes", "err", "未选择任何兑换码。");
+    }
+    let ip = client_ip(&state, &headers, addr);
+
+    match form.action.as_str() {
+        "enable" => match state.db.batch_set_enabled(&ids, true).await {
+            Ok(n) => {
+                state.db.log_audit("批量启用兑换码", &format!("{n} 项"), "", &ip).await;
+                redirect_with_msg("/admin/codes", "ok", &format!("已批量启用 {n} 个兑换码。"))
+            }
+            Err(e) => redirect_with_msg("/admin/codes", "err", &e),
+        },
+        "disable" => match state.db.batch_set_enabled(&ids, false).await {
+            Ok(n) => {
+                state.db.log_audit("批量停用兑换码", &format!("{n} 项"), "", &ip).await;
+                redirect_with_msg("/admin/codes", "ok", &format!("已批量停用 {n} 个兑换码。"))
+            }
+            Err(e) => redirect_with_msg("/admin/codes", "err", &e),
+        },
+        "delete" => match state.db.batch_delete_unused(&ids).await {
+            Ok(n) => {
+                state
+                    .db
+                    .log_audit("批量删除兑换码", &format!("请求 {} 项", ids.len()), &format!("实际删除未使用 {n} 项"), &ip)
+                    .await;
+                redirect_with_msg(
+                    "/admin/codes",
+                    "ok",
+                    &format!("已删除 {n} 个未使用兑换码（已使用过的自动保留）。"),
+                )
+            }
+            Err(e) => redirect_with_msg("/admin/codes", "err", &e),
+        },
+        _ => redirect_with_msg("/admin/codes", "err", "未知的批量操作。"),
+    }
+}
+
+pub async fn admin_disable_code_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg("/admin/codes", "err", "请求校验失败。");
+    }
+    let _ = state.db.toggle_code_enabled(id, false).await;
+    let ip = client_ip(&state, &headers, addr);
+    state.db.log_audit("停用兑换码", &format!("ID #{id}"), "", &ip).await;
+    redirect_with_msg("/admin/codes", "ok", "已停用该兑换码。")
+}
+
+pub async fn admin_enable_code_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg("/admin/codes", "err", "请求校验失败。");
+    }
+    let _ = state.db.toggle_code_enabled(id, true).await;
+    let ip = client_ip(&state, &headers, addr);
+    state.db.log_audit("启用兑换码", &format!("ID #{id}"), "", &ip).await;
+    redirect_with_msg("/admin/codes", "ok", "已重新启用该兑换码。")
+}
+
+pub async fn admin_delete_code_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg("/admin/codes", "err", "请求校验失败。");
+    }
+    let ip = client_ip(&state, &headers, addr);
+    match state.db.delete_unused_code(id).await {
+        Ok(true) => {
+            state.db.log_audit("删除兑换码", &format!("ID #{id}"), "未使用码已删除", &ip).await;
+            redirect_with_msg("/admin/codes", "ok", "已删除未使用的兑换码。")
+        }
+        Ok(false) => redirect_with_msg("/admin/codes", "err", "该兑换码已被使用过，无法删除（可停用）。"),
+        Err(e) => redirect_with_msg("/admin/codes", "err", &e),
+    }
+}
+
+pub async fn admin_export_csv_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<AdminCodesQuery>,
+) -> Response {
+    if get_admin_session(&state, &headers).is_none() {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let filter = CodeFilter {
+        search: q.q.as_deref().unwrap_or(""),
+        status: q.status.as_deref().unwrap_or(""),
+        coin_type: q.coin.as_deref().unwrap_or(""),
+        note: q.note.as_deref().unwrap_or(""),
+    };
+    match state.db.export_codes_csv(&filter).await {
+        Ok(csv) => (
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"openmu-redeem-codes.csv\"",
+                ),
+            ],
+            csv,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+pub async fn admin_export_txt_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<AdminCodesQuery>,
+) -> Response {
+    if get_admin_session(&state, &headers).is_none() {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let filter = CodeFilter {
+        search: q.q.as_deref().unwrap_or(""),
+        status: q.status.as_deref().unwrap_or(""),
+        coin_type: q.coin.as_deref().unwrap_or(""),
+        note: q.note.as_deref().unwrap_or(""),
+    };
+    match state.db.export_codes_txt(&filter).await {
+        Ok(txt) => (
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"openmu-redeem-codes.txt\"",
+                ),
+            ],
+            txt,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+// 3. 核销与发放日志
+#[derive(Deserialize, Default)]
+pub struct AdminLogsQuery {
+    pub q: Option<String>,
+    pub status: Option<String>,
+    pub ok: Option<String>,
+    pub err: Option<String>,
+}
+
+pub async fn admin_logs_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<AdminLogsQuery>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    let search = q.q.as_deref().unwrap_or("");
+    let status = q.status.as_deref().unwrap_or("");
+    let (settings, stats_res, logs_res) = tokio::join!(
+        state.db.get_effective_settings(&state.cfg),
+        state.db.get_stats(),
+        state.db.list_logs_filtered(search, status, 300)
+    );
+    let stats = stats_res.unwrap_or_default();
+    let ctx = make_admin_ctx(&state, &settings, "logs", "核销与发放日志", &admin_sess.csrf, stats.uncertain_logs);
+    Html(views::admin_logs_page(
+        &ctx,
+        &logs_res.unwrap_or_default(),
+        search,
+        status,
+        q.ok.as_deref(),
+        q.err.as_deref(),
+    ))
+    .into_response()
+}
+
+pub async fn admin_export_logs_csv_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<AdminLogsQuery>,
+) -> Response {
+    if get_admin_session(&state, &headers).is_none() {
+        return Redirect::to("/admin/login").into_response();
+    }
+    let search = q.q.as_deref().unwrap_or("");
+    let status = q.status.as_deref().unwrap_or("");
+    match state.db.export_logs_csv(search, status).await {
+        Ok(csv) => (
+            [
+                (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    "attachment; filename=\"openmu-redeem-logs.csv\"",
+                ),
+            ],
+            csv,
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+pub async fn admin_retry_log_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(log_id): Path<i64>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg("/admin/logs", "err", "请求校验失败。");
+    }
+    let Some(log) = state.db.get_log_by_id(log_id).await.ok().flatten() else {
+        return redirect_with_msg("/admin/logs", "err", "未找到该日志记录。");
+    };
+    if log.status != "uncertain" && log.status != "pending" {
+        return redirect_with_msg("/admin/logs", "err", "仅支持重试“待核对/处理中”状态的记录。");
+    }
+    let ip = client_ip(&state, &headers, addr);
+    let reason = format!("兑换码重试 {}", log.code_text);
+    match state
+        .openmu
+        .grant_coins(
+            &log.login_name,
+            &log.coin_type,
+            log.amount as i32,
+            &reason,
+            &log.reference,
+        )
+        .await
+    {
+        GrantOutcome::Granted(gid) | GrantOutcome::AlreadyGranted(gid) => {
+            let _ = state.db.mark_redeem_succeeded(log.id, gid.as_deref()).await;
+            state
+                .db
+                .log_audit("幂等重试发币成功", &log.login_name, &format!("流水 {}", log.reference), &ip)
+                .await;
+            redirect_with_msg("/admin/logs", "ok", "幂等重试成功，已确认到账！")
+        }
+        GrantOutcome::Rejected(err) => {
+            let _ = state.db.rollback_redeem_failed(log.id, log.code_id, &err).await;
+            state
+                .db
+                .log_audit("幂等重试被拒并回滚", &log.login_name, &err, &ip)
+                .await;
+            redirect_with_msg("/admin/logs", "err", &format!("重试被 OpenMU 拒绝，已回滚名额：{err}"))
+        }
+        GrantOutcome::Uncertain(err) => {
+            let _ = state.db.mark_redeem_uncertain(log.id, &err).await;
+            redirect_with_msg("/admin/logs", "err", &format!("重试仍超时：{err}"))
+        }
+    }
+}
+
+// 4. 资产发放与查询
+#[derive(Deserialize, Default)]
+pub struct AdminGrantsQuery {
+    pub login: Option<String>,
+    pub ok: Option<String>,
+    pub err: Option<String>,
+}
+
+pub async fn admin_grants_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<AdminGrantsQuery>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    let (settings, stats_res) = tokio::join!(state.db.get_effective_settings(&state.cfg), state.db.get_stats());
+    let stats = stats_res.unwrap_or_default();
+    let lookup_login = q.login.as_deref().unwrap_or("").trim();
+    let lookup_res = if !lookup_login.is_empty() && state.openmu.has_cashshop_balance_key() {
+        Some(state.openmu.cash_shop_summary(lookup_login).await)
+    } else {
+        None
+    };
+    let ctx = make_admin_ctx(
+        &state,
+        &settings,
+        "grants",
+        "资产发放与查询",
+        &admin_sess.csrf,
+        stats.uncertain_logs,
+    );
+    Html(views::admin_grants_page(
+        &ctx,
+        lookup_login,
+        lookup_res.as_ref().map(|r| r.as_ref().map(|o| o.as_ref()).map_err(|s| s.as_str())),
+        q.ok.as_deref(),
+        q.err.as_deref(),
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct ManualGrantForm {
+    pub csrf: String,
+    #[serde(default)]
+    pub mode: String,
+    pub login_name: String,
+    pub coin_type: String,
+    pub amount: i32,
+    #[serde(default)]
+    pub reason: String,
+}
+
+pub async fn admin_manual_grant_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<ManualGrantForm>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg("/admin/grants", "err", "请求校验失败。");
+    }
+    let login = form.login_name.trim();
+    if let Err(e) = validate_login_name(login) {
+        return redirect_with_msg("/admin/grants", "err", e);
+    }
+    if !matches!(form.coin_type.as_str(), "WCoinC" | "WCoinP" | "GoblinPoints") {
+        return redirect_with_msg("/admin/grants", "err", "不支持的币种。");
+    }
+    if form.amount <= 0 || form.amount > 10_000_000 {
+        return redirect_with_msg("/admin/grants", "err", "变动数量必须在 1～10000000 之间。");
+    }
+    let is_deduct = form.mode == "deduct";
+    let signed_amount = if is_deduct { -form.amount } else { form.amount };
+    let default_reason = if is_deduct { "管理员手动扣除" } else { "管理员手动发放" };
+    let reason = if form.reason.trim().is_empty() {
+        default_reason
+    } else {
+        form.reason.trim()
+    };
+    let reference = format!(
+        "{}-{}",
+        if is_deduct { "deduct" } else { "manual" },
+        Uuid::new_v4().simple()
+    );
+    let ip = client_ip(&state, &headers, addr);
+    let audit_action = if is_deduct { "管理员扣除资产" } else { "管理员直发资产" };
+
+    match state
+        .openmu
+        .grant_coins(login, &form.coin_type, signed_amount, reason, &reference)
+        .await
+    {
+        GrantOutcome::Granted(gid) | GrantOutcome::AlreadyGranted(gid) => {
+            let _ = state
+                .db
+                .record_manual_grant(login, &form.coin_type, signed_amount, &reference, gid.as_deref(), "succeeded", None)
+                .await;
+            state
+                .db
+                .log_audit(audit_action, login, &format!("{signed_amount:+} {} ({reason})", form.coin_type), &ip)
+                .await;
+            let verb = if is_deduct { "扣除" } else { "发放" };
+            redirect_with_msg(
+                "/admin/grants",
+                "ok",
+                &format!("已成功向 {login} {verb} {} {}。", form.amount, form.coin_type),
+            )
+        }
+        GrantOutcome::Rejected(err) => {
+            let _ = state
+                .db
+                .record_manual_grant(login, &form.coin_type, signed_amount, &reference, None, "failed", Some(&err))
+                .await;
+            redirect_with_msg("/admin/grants", "err", &format!("操作失败：{err}"))
+        }
+        GrantOutcome::Uncertain(err) => {
+            let _ = state
+                .db
+                .record_manual_grant(login, &form.coin_type, signed_amount, &reference, None, "uncertain", Some(&err))
+                .await;
+            redirect_with_msg(
+                "/admin/grants",
+                "err",
+                &format!("通信超时，已记为待核对，请勿重复提交，可前往「核销与发放日志」点幂等重试：{err}"),
+            )
+        }
+    }
+}
+
+// 5. 玩家与实时运维
+#[derive(Deserialize, Default)]
+pub struct AdminPlayersQuery {
+    #[serde(rename = "char")]
+    pub char_name: Option<String>,
+    pub online: Option<String>,
+    pub ok: Option<String>,
+    pub err: Option<String>,
+}
+
+pub async fn admin_players_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<AdminPlayersQuery>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    let (settings, stats_res, ranking, server_status) = tokio::join!(
+        state.db.get_effective_settings(&state.cfg),
+        state.db.get_stats(),
+        state.openmu.ranking(30, None),
+        state.openmu.status()
+    );
+    let stats = stats_res.unwrap_or_default();
+
+    let char_q = q.char_name.as_deref().unwrap_or("").trim();
+    let char_res = if !char_q.is_empty() {
+        Some(state.openmu.character(char_q).await)
+    } else {
+        None
+    };
+
+    let online_q = q.online.as_deref().unwrap_or("").trim();
+    let online_res = if !online_q.is_empty() && state.openmu.has_operator_key() {
+        Some(state.openmu.is_account_online(online_q).await)
+    } else {
+        None
+    };
+
+    let ctx = make_admin_ctx(
+        &state,
+        &settings,
+        "players",
+        "玩家与实时运维",
+        &admin_sess.csrf,
+        stats.uncertain_logs,
+    );
+    Html(views::admin_players_page(
+        &ctx,
+        char_q,
+        char_res.as_ref().map(|r| r.as_ref().map(|o| o.as_ref()).map_err(|s| s.as_str())),
+        online_q,
+        online_res
+            .as_ref()
+            .map(|r| r.as_ref().copied().map_err(|s| s.as_str())),
+        ranking.as_deref().map_err(|s| s.as_str()),
+        server_status.as_ref().map_err(|s| s.as_str()),
+        q.ok.as_deref(),
+        q.err.as_deref(),
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct BroadcastForm {
+    pub csrf: String,
+    pub server_id: i32,
+    pub message: String,
+}
+
+pub async fn admin_broadcast_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<BroadcastForm>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg("/admin/players", "err", "请求校验失败。");
+    }
+    let msg = form.message.trim();
+    if msg.is_empty() || msg.chars().count() > 120 {
+        return redirect_with_msg("/admin/players", "err", "公告内容需为 1～120 个字符。");
+    }
+    let ip = client_ip(&state, &headers, addr);
+    match state.openmu.send_global_message(form.server_id, msg).await {
+        Ok(()) => {
+            state
+                .db
+                .log_audit("推送全服公告", &format!("Server {}", form.server_id), msg, &ip)
+                .await;
+            redirect_with_msg("/admin/players", "ok", "全服金色公告已推送！")
+        }
+        Err(e) => redirect_with_msg("/admin/players", "err", &e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PlayerStateForm {
+    pub csrf: String,
+    pub login_name: String,
+    pub state: String,
+    pub reason: String,
+}
+
+pub async fn admin_player_state_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<PlayerStateForm>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg("/admin/players", "err", "请求校验失败。");
+    }
+    let login = form.login_name.trim();
+    if let Err(e) = validate_login_name(login) {
+        return redirect_with_msg("/admin/players", "err", e);
+    }
+    if !matches!(form.state.as_str(), "Normal" | "Banned" | "TemporarilyBanned") {
+        return redirect_with_msg("/admin/players", "err", "无效的账号状态。");
+    }
+    let reason = form.reason.trim();
+    if reason.is_empty() {
+        return redirect_with_msg("/admin/players", "err", "请填写修改状态的原因。");
+    }
+    let ip = client_ip(&state, &headers, addr);
+    match state.openmu.set_account_state(login, &form.state, reason).await {
+        Ok(()) => {
+            state
+                .db
+                .log_audit("修改账号状态", login, &format!("{} ({reason})", form.state), &ip)
+                .await;
+            redirect_with_msg("/admin/players", "ok", &format!("已将账号 {login} 状态更新为 {}。", form.state))
+        }
+        Err(e) => redirect_with_msg("/admin/players", "err", &e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PlayerResetPwdForm {
+    pub csrf: String,
+    pub login_name: String,
+    pub new_password: String,
+}
+
+pub async fn admin_player_reset_pwd_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<PlayerResetPwdForm>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg("/admin/players", "err", "请求校验失败。");
+    }
+    let login = form.login_name.trim();
+    if let Err(e) = validate_login_name(login) {
+        return redirect_with_msg("/admin/players", "err", e);
+    }
+    if let Err(e) = validate_password(&form.new_password) {
+        return redirect_with_msg("/admin/players", "err", e);
+    }
+    let ip = client_ip(&state, &headers, addr);
+    match state
+        .openmu
+        .admin_reset_password(login, &form.new_password, "门户管理员重置")
+        .await
+    {
+        Ok(()) => {
+            state.db.log_audit("管理员重置密码", login, "已重置离线账号密码", &ip).await;
+            redirect_with_msg("/admin/players", "ok", &format!("已成功重置账号 {login} 的游戏密码。"))
+        }
+        Err(e) => redirect_with_msg("/admin/players", "err", &e),
+    }
+}
+
+// 6. 公告与站点设置
+pub async fn admin_announcements_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<FlashQuery>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    let (settings, stats_res, announcements_res) = tokio::join!(
+        state.db.get_effective_settings(&state.cfg),
+        state.db.get_stats(),
+        state.db.list_all_announcements()
+    );
+    let stats = stats_res.unwrap_or_default();
+    let ctx = make_admin_ctx(
+        &state,
+        &settings,
+        "announcements",
+        "公告与站点设置",
+        &admin_sess.csrf,
+        stats.uncertain_logs,
+    );
+    Html(views::admin_announcements_page(
+        &ctx,
+        &announcements_res.unwrap_or_default(),
+        q.ok.as_deref(),
+        q.err.as_deref(),
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct AnnouncementForm {
+    pub csrf: String,
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub pinned: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<String>,
+}
+
+fn sanitize_ann_category(cat: &str) -> &'static str {
+    match cat {
+        "event" => "event",
+        "update" => "update",
+        "maintenance" => "maintenance",
+        _ => "notice",
+    }
+}
+
+pub async fn admin_announcement_create_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<AnnouncementForm>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg("/admin/announcements", "err", "请求校验失败。");
+    }
+    let title = form.title.trim();
+    let content = form.content.trim();
+    if title.is_empty() || content.is_empty() {
+        return redirect_with_msg("/admin/announcements", "err", "公告标题和正文不能为空。");
+    }
+    let cat = sanitize_ann_category(&form.category);
+    let pinned = form.pinned.is_some();
+    let enabled = form.enabled.is_some();
+    let ip = client_ip(&state, &headers, addr);
+    match state.db.create_announcement(title, content, cat, pinned, enabled).await {
+        Ok(id) => {
+            state.db.log_audit("发布公告", &format!("ID #{id}"), title, &ip).await;
+            redirect_with_msg("/admin/announcements", "ok", "公告已发布。")
+        }
+        Err(e) => redirect_with_msg("/admin/announcements", "err", &e),
+    }
+}
+
+pub async fn admin_announcement_update_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(form): Form<AnnouncementForm>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg("/admin/announcements", "err", "请求校验失败。");
+    }
+    let title = form.title.trim();
+    let content = form.content.trim();
+    if title.is_empty() || content.is_empty() {
+        return redirect_with_msg("/admin/announcements", "err", "公告标题和正文不能为空。");
+    }
+    let cat = sanitize_ann_category(&form.category);
+    let ip = client_ip(&state, &headers, addr);
+    match state
+        .db
+        .update_announcement(id, title, content, cat, form.pinned.is_some(), form.enabled.is_some())
+        .await
+    {
+        Ok(()) => {
+            state.db.log_audit("更新公告", &format!("ID #{id}"), title, &ip).await;
+            redirect_with_msg("/admin/announcements", "ok", "公告已更新。")
+        }
+        Err(e) => redirect_with_msg("/admin/announcements", "err", &e),
+    }
+}
+
+pub async fn admin_announcement_delete_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg("/admin/announcements", "err", "请求校验失败。");
+    }
+    let ip = client_ip(&state, &headers, addr);
+    match state.db.delete_announcement(id).await {
+        Ok(()) => {
+            state.db.log_audit("删除公告", &format!("ID #{id}"), "", &ip).await;
+            redirect_with_msg("/admin/announcements", "ok", "公告已删除。")
+        }
+        Err(e) => redirect_with_msg("/admin/announcements", "err", &e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct SiteSettingsForm {
+    pub csrf: String,
+    pub site_title: String,
+    #[serde(default)]
+    pub client_version: String,
+    pub game_domain: String,
+    pub game_port: u16,
+    #[serde(default)]
+    pub client_download_url: String,
+    #[serde(default)]
+    pub banner_notice: String,
+    #[serde(default)]
+    pub register_closed_message: String,
+    #[serde(default)]
+    pub allow_registration: Option<String>,
+    #[serde(default)]
+    pub allow_redeem: Option<String>,
+}
+
+pub async fn admin_settings_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<SiteSettingsForm>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg("/admin/announcements", "err", "请求校验失败。");
+    }
+    let site_title = form.site_title.trim();
+    let game_domain = form.game_domain.trim();
+    if site_title.is_empty() || game_domain.is_empty() {
+        return redirect_with_msg("/admin/announcements", "err", "站点标题和游戏域名不能为空。");
+    }
+    if form.game_port == 0 {
+        return redirect_with_msg("/admin/announcements", "err", "游戏端口无效。");
+    }
+    let dl = form.client_download_url.trim();
+    if !dl.is_empty() && !dl.starts_with("http://") && !dl.starts_with("https://") {
+        return redirect_with_msg("/admin/announcements", "err", "客户端下载地址必须以 http:// 或 https:// 开头。");
+    }
+    let port_str = form.game_port.to_string();
+    let allow_reg = if form.allow_registration.is_some() { "true" } else { "false" };
+    let allow_rdm = if form.allow_redeem.is_some() { "true" } else { "false" };
+
+    let pairs = [
+        ("site_title", site_title),
+        ("client_version", form.client_version.trim()),
+        ("game_domain", game_domain),
+        ("game_port", port_str.as_str()),
+        ("client_download_url", dl),
+        ("banner_notice", form.banner_notice.trim()),
+        ("register_closed_message", form.register_closed_message.trim()),
+        ("allow_registration", allow_reg),
+        ("allow_redeem", allow_rdm),
+    ];
+    let ip = client_ip(&state, &headers, addr);
+    match state.db.save_settings(&pairs).await {
+        Ok(()) => {
+            state
+                .db
+                .log_audit(
+                    "更新站点设置",
+                    site_title,
+                    &format!("注册={allow_reg}, 兑换={allow_rdm}, 连接={game_domain}:{port_str}"),
+                    &ip,
+                )
+                .await;
+            redirect_with_msg("/admin/announcements", "ok", "站点设置已保存并立即生效。")
+        }
+        Err(e) => redirect_with_msg("/admin/announcements", "err", &e),
+    }
+}
+
+// 7. 操作审计日志
+#[derive(Deserialize, Default)]
+pub struct AdminAuditQuery {
+    pub q: Option<String>,
+}
+
+pub async fn admin_audit_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<AdminAuditQuery>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    let search = q.q.as_deref().unwrap_or("");
+    let (settings, stats_res, logs_res) = tokio::join!(
+        state.db.get_effective_settings(&state.cfg),
+        state.db.get_stats(),
+        state.db.list_audit_logs(search, 300)
+    );
+    let stats = stats_res.unwrap_or_default();
+    let ctx = make_admin_ctx(
+        &state,
+        &settings,
+        "audit",
+        "操作审计日志",
+        &admin_sess.csrf,
+        stats.uncertain_logs,
+    );
+    Html(views::admin_audit_page(&ctx, &logs_res.unwrap_or_default(), search)).into_response()
+}

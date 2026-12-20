@@ -1,0 +1,176 @@
+mod config;
+mod db;
+mod handlers;
+mod i18n;
+mod icons;
+mod openmu;
+mod security;
+mod views;
+
+use axum::http::header;
+use axum::http::HeaderValue;
+use axum::routing::{get, post};
+use axum::Router;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+use tower_http::compression::CompressionLayer;
+use tower_http::set_header::SetResponseHeaderLayer;
+use tower_http::trace::TraceLayer;
+use tracing_subscriber::EnvFilter;
+
+use crate::config::Config;
+use crate::db::Db;
+use crate::handlers::AppState;
+use crate::openmu::OpenMuClient;
+use crate::security::{CaptchaStore, RateLimiter};
+
+#[tokio::main]
+async fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,tower_http=info")),
+        )
+        .init();
+
+    let cfg = match Config::from_env() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("配置错误：{e}");
+            std::process::exit(1);
+        }
+    };
+
+    let db = match Db::open(&cfg.database_path).await {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::error!("数据库初始化失败：{e}");
+            std::process::exit(1);
+        }
+    };
+
+    let openmu = match OpenMuClient::new(&cfg) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("OpenMU 客户端初始化失败：{e}");
+            std::process::exit(1);
+        }
+    };
+
+    let listen_addr = cfg.listen_addr;
+    tracing::info!(
+        "OpenMU 玩家门户启动中：监听 {listen_addr}，对接 {}，余额密钥={}，运维密钥={}",
+        cfg.openmu_api_base,
+        if openmu.has_cashshop_balance_key() { "已启用" } else { "未配置" },
+        if openmu.has_operator_key() { "已启用" } else { "未配置" }
+    );
+
+    let state = Arc::new(AppState {
+        cfg,
+        db,
+        openmu,
+        limiter: RateLimiter::new(),
+        captcha: CaptchaStore::default(),
+        account_cache: Mutex::new(HashMap::new()),
+        generated_cache: Mutex::new(HashMap::new()),
+    });
+
+    let app = Router::new()
+        // 静态资源与健康检查
+        .route("/healthz", get(handlers::healthz))
+        .route("/static/style.css", get(handlers::static_css))
+        .route("/static/app.js", get(handlers::static_js))
+        .route("/captcha.json", get(handlers::captcha_json))
+        // 玩家前台
+        .route("/", get(handlers::home))
+        .route("/register", get(handlers::register_get).post(handlers::register_post))
+        .route("/login", get(handlers::login_get).post(handlers::login_post))
+        .route("/logout", post(handlers::logout_post))
+        .route("/account", get(handlers::account_get))
+        .route("/account/password", post(handlers::account_password_post))
+        .route("/redeem", get(handlers::redeem_get).post(handlers::redeem_post))
+        .route("/ranking", get(handlers::ranking_get))
+        .route("/characters/{name}", get(handlers::character_get))
+        .route("/events", get(handlers::events_get))
+        // 管理后台登录 / 退出
+        .route("/admin/login", get(handlers::admin_login_get).post(handlers::admin_login_post))
+        .route("/admin/logout", post(handlers::admin_logout_post))
+        // 1. 数据总览
+        .route("/admin", get(handlers::admin_overview_get))
+        // 2. 兑换码管理
+        .route("/admin/codes", get(handlers::admin_codes_get))
+        .route("/admin/codes/generate", post(handlers::admin_generate_codes_post))
+        .route("/admin/codes/batch", post(handlers::admin_batch_codes_post))
+        .route("/admin/codes/export", get(handlers::admin_export_csv_get))
+        .route("/admin/codes/export-txt", get(handlers::admin_export_txt_get))
+        .route("/admin/codes/{id}/disable", post(handlers::admin_disable_code_post))
+        .route("/admin/codes/{id}/enable", post(handlers::admin_enable_code_post))
+        .route("/admin/codes/{id}/delete", post(handlers::admin_delete_code_post))
+        // 3. 核销与发放日志
+        .route("/admin/logs", get(handlers::admin_logs_get))
+        .route("/admin/logs/export", get(handlers::admin_export_logs_csv_get))
+        .route("/admin/logs/{id}/retry", post(handlers::admin_retry_log_post))
+        // 4. 资产发放与查询
+        .route("/admin/grants", get(handlers::admin_grants_get))
+        .route("/admin/grant", post(handlers::admin_manual_grant_post))
+        // 5. 玩家与实时运维
+        .route("/admin/players", get(handlers::admin_players_get))
+        .route("/admin/players/broadcast", post(handlers::admin_broadcast_post))
+        .route("/admin/players/state", post(handlers::admin_player_state_post))
+        .route("/admin/players/reset-password", post(handlers::admin_player_reset_pwd_post))
+        // 6. 公告与站点设置
+        .route("/admin/announcements", get(handlers::admin_announcements_get))
+        .route("/admin/announcements/create", post(handlers::admin_announcement_create_post))
+        .route("/admin/announcements/{id}/update", post(handlers::admin_announcement_update_post))
+        .route("/admin/announcements/{id}/delete", post(handlers::admin_announcement_delete_post))
+        .route("/admin/settings", post(handlers::admin_settings_post))
+        // 7. 操作审计日志
+        .route("/admin/audit", get(handlers::admin_audit_get))
+        .with_state(state)
+        .layer(CompressionLayer::new())
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::X_FRAME_OPTIONS,
+            HeaderValue::from_static("DENY"),
+        ))
+        .layer(SetResponseHeaderLayer::if_not_present(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("strict-origin-when-cross-origin"),
+        ))
+        .layer(TraceLayer::new_for_http());
+
+    let listener = tokio::net::TcpListener::bind(listen_addr)
+        .await
+        .expect("绑定监听地址失败");
+
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("HTTP 服务异常退出");
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        let _ = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("register SIGTERM handler")
+            .recv()
+            .await;
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+    tracing::info!("收到停止信号，正在优雅关闭门户服务…");
+}

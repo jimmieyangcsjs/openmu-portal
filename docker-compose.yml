@@ -1,0 +1,52 @@
+services:
+  portal:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: openmu-portal
+    restart: unless-stopped
+    networks:
+      - proxy
+    environment:
+      TZ: Asia/Shanghai
+      LISTEN_ADDR: 0.0.0.0:3000
+      DATABASE_PATH: /data/portal.db
+
+      # 站点展示信息（首次默认值；运行后可在后台「公告与站点设置」即时覆盖）
+      SITE_TITLE: ${SITE_TITLE:-奇迹MU 玩家门户}
+      GAME_DOMAIN: ${GAME_DOMAIN:-mu.example.com}
+      GAME_PORT: ${GAME_PORT:-44406}
+      CLIENT_DOWNLOAD_URL: ${CLIENT_DOWNLOAD_URL:-}
+      ANNOUNCEMENT: ${ANNOUNCEMENT:-}
+      ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-true}
+
+      # OpenMU 内部 API（与 openmu-server 同在 npm_default 网络，无需暴露宿主机端口）
+      OPENMU_API_BASE: ${OPENMU_API_BASE:-http://openmu-server:8080/api/website}
+      # 必填：Web Manager 角色 API Key
+      OPENMU_API_KEY: ${OPENMU_API_KEY}
+      # 可选：Cash Shop 角色 API Key（启用个人中心与后台商城币余额查询）
+      OPENMU_CASHSHOP_KEY: ${OPENMU_CASHSHOP_KEY:-}
+      # 可选：Operator 角色 API Key（启用后台全服公告、在线查询、封禁/解封与重置密码）
+      OPENMU_OPERATOR_KEY: ${OPENMU_OPERATOR_KEY:-}
+
+      # 安全配置（在 Portainer 环境变量里填写强随机值）
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      SESSION_SECRET: ${SESSION_SECRET}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      TRUST_PROXY: ${TRUST_PROXY:-true}
+      SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-24}
+    volumes:
+      - portal-data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  portal-data:
+
+networks:
+  proxy:
+    external: true
+    name: npm_default
