@@ -1032,3 +1032,44 @@ dialog p {
     animation-duration: 0.01ms !important;
   }
 }
+
+/* === Account & Character Admin Additions === */
+.danger-zone {
+  border-color: rgba(239, 68, 68, 0.45);
+  background: linear-gradient(180deg, rgba(127, 29, 29, 0.14), rgba(15, 23, 42, 0.85));
+}
+.kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px 14px;
+}
+.kv-item {
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 9px 12px;
+}
+.kv-item .k {
+  font-size: 0.74rem;
+  color: var(--muted);
+  margin-bottom: 3px;
+}
+.kv-item .v {
+  font-size: 0.9rem;
+  font-weight: 600;
+  word-break: break-all;
+}
+.pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}

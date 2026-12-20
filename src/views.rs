@@ -9,6 +9,10 @@ use crate::db::{
 use crate::i18n::*;
 use crate::icons;
 use crate::openmu::*;
+use crate::pg::{
+    PgAccountDetail, PgAccountRow, PgCharacterDetail, PgCharacterRow, PgCharacterStats,
+    PgMapOption, PgStats,
+};
 
 pub fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -41,6 +45,10 @@ fn confirm_dialog_html() -> &'static str {
     r#"<dialog id="confirm-dialog" closedby="any" aria-labelledby="confirm-title">
   <h1 id="confirm-title">请确认操作</h1>
   <p id="confirm-body">确认继续执行此操作吗？</p>
+  <div id="confirm-match-wrap" class="field" style="display:none;margin-top:12px">
+    <label for="confirm-match-input" id="confirm-match-label">请输入目标名称以确认</label>
+    <input type="text" id="confirm-match-input" autocomplete="off" placeholder="输入精确名称">
+  </div>
   <form method="dialog" class="dialog-actions">
     <button type="submit" value="cancel" class="btn" autofocus>取消</button>
     <button type="submit" value="confirm" id="confirm-ok-btn" class="btn btn-danger">确认执行</button>
@@ -146,6 +154,7 @@ pub struct AdminCtx<'a> {
     pub uncertain_count: i64,
     pub has_cashshop_key: bool,
     pub has_operator_key: bool,
+    pub has_pg: bool,
 }
 
 pub fn admin_layout(ctx: &AdminCtx<'_>, body: &str) -> String {
@@ -178,6 +187,7 @@ pub fn admin_layout(ctx: &AdminCtx<'_>, body: &str) -> String {
         <a href="/admin/grants"{}>{}<span>资产发放与查询</span></a>
         <a href="/admin/logs"{}>{}<span>核销与发放日志</span>{badge_pending}</a>
         <div class="admin-nav-section">玩家与运营</div>
+        <a href="/admin/accounts"{}>{}<span>账号与角色管理</span></a>
         <a href="/admin/players"{}>{}<span>玩家与实时运维</span></a>
         <a href="/admin/announcements"{}>{}<span>公告与站点设置</span></a>
         <a href="/admin/audit"{}>{}<span>操作审计日志</span></a>
@@ -185,6 +195,7 @@ pub fn admin_layout(ctx: &AdminCtx<'_>, body: &str) -> String {
       <div class="admin-sidebar-foot">
         <div style="display:flex;gap:6px;flex-wrap:wrap">
           <span class="badge badge-green">WebManager</span>
+          {}
           {}
           {}
         </div>
@@ -224,6 +235,8 @@ pub fn admin_layout(ctx: &AdminCtx<'_>, body: &str) -> String {
         icons::coins(16),
         aria_current(ctx.active, "logs"),
         icons::scroll(16),
+        aria_current(ctx.active, "accounts"),
+        icons::shield(16),
         aria_current(ctx.active, "players"),
         icons::users(16),
         aria_current(ctx.active, "announcements"),
@@ -239,6 +252,11 @@ pub fn admin_layout(ctx: &AdminCtx<'_>, body: &str) -> String {
             r#"<span class="badge badge-purple">Operator</span>"#
         } else {
             r#"<span class="badge badge-gray">无运维密钥</span>"#
+        },
+        if ctx.has_pg {
+            r#"<span class="badge badge-green">PostgreSQL</span>"#
+        } else {
+            r#"<span class="badge badge-gray">无库直连</span>"#
         },
         icons::external(14),
         esc(ctx.csrf),
@@ -1624,6 +1642,7 @@ pub fn admin_logs_page(
 // === Admin 4: Manual Grants & Balance Lookup ===
 pub fn admin_grants_page(
     ctx: &AdminCtx<'_>,
+    prefill_login: &str,
     lookup_login: &str,
     lookup_result: Option<Result<Option<&CashShopSummary>, &str>>,
     ok: Option<&str>,
@@ -1639,7 +1658,7 @@ pub fn admin_grants_page(
     <form method="post" action="/admin/grant">
       <input type="hidden" name="csrf" value="{}">
       <input type="hidden" name="mode" value="grant">
-      <div class="field"><label for="grant_login">目标游戏账号</label><input type="text" id="grant_login" name="login_name" maxlength="10" required placeholder="输入精确的登录账号"></div>
+      <div class="field"><label for="grant_login">目标游戏账号</label><input type="text" id="grant_login" name="login_name" value="{}" maxlength="10" required placeholder="输入精确的登录账号"></div>
       <div class="form-row">
         <div class="field"><label for="grant_coin">币种</label><select id="grant_coin" name="coin_type"><option value="WCoinC">WCoin (C) 积分</option><option value="WCoinP">WCoin (P) 绑定币</option><option value="GoblinPoints">哥布林积分</option></select></div>
         <div class="field"><label for="grant_amount">发放数量</label><input type="number" id="grant_amount" name="amount" min="1" max="10000000" value="500" required></div>
@@ -1654,7 +1673,7 @@ pub fn admin_grants_page(
     <form method="post" action="/admin/grant" data-confirm-title="确认扣除玩家资产" data-confirm="即将从目标账号扣除指定数量的商城币，操作将写入审计日志。确认执行？" data-confirm-label="确认扣除">
       <input type="hidden" name="csrf" value="{}">
       <input type="hidden" name="mode" value="deduct">
-      <div class="field"><label for="ded_login">目标游戏账号</label><input type="text" id="ded_login" name="login_name" maxlength="10" required placeholder="输入精确的登录账号"></div>
+      <div class="field"><label for="ded_login">目标游戏账号</label><input type="text" id="ded_login" name="login_name" value="{}" maxlength="10" required placeholder="输入精确的登录账号"></div>
       <div class="form-row">
         <div class="field"><label for="ded_coin">币种</label><select id="ded_coin" name="coin_type"><option value="WCoinC">WCoin (C) 积分</option><option value="WCoinP">WCoin (P) 绑定币</option><option value="GoblinPoints">哥布林积分</option></select></div>
         <div class="field"><label for="ded_amount">扣除数量（填正数）</label><input type="number" id="ded_amount" name="amount" min="1" max="10000000" value="100" required></div>
@@ -1666,8 +1685,10 @@ pub fn admin_grants_page(
 </div>"#,
         icons::coins(16),
         esc(ctx.csrf),
+        esc(prefill_login),
         icons::alert_circle(16),
-        esc(ctx.csrf)
+        esc(ctx.csrf),
+        esc(prefill_login)
     );
 
     let _ = write!(
@@ -2083,4 +2104,692 @@ fn status_badge_html(status: &str) -> String {
         _ => "badge-gray",
     };
     format!(r#"<span class="badge {cls}">{}</span>"#, redeem_status_label(status))
+}
+
+// === Admin 8: Game Accounts & Characters Management (requires OPENMU_PG_URL) ===
+
+fn account_state_code_badge(state: i32) -> String {
+    let cls = match state {
+        0 => "badge-green",
+        2 | 3 => "badge-purple",
+        4 | 5 => "badge-red",
+        1 => "badge-blue",
+        _ => "badge-gray",
+    };
+    format!(r#"<span class="badge {cls}">{}</span>"#, account_state_code_label(state))
+}
+
+fn char_status_badge(status: i32) -> String {
+    let cls = match status {
+        0 => "badge-green",
+        32 => "badge-purple",
+        1 => "badge-red",
+        _ => "badge-gray",
+    };
+    format!(r#"<span class="badge {cls}">{}</span>"#, character_status_label(status))
+}
+
+fn hero_state_badge(state: i32) -> String {
+    let cls = match state {
+        1 | 2 => "badge-blue",
+        4 | 5 | 6 => "badge-red",
+        _ => "badge-gray",
+    };
+    format!(r#"<span class="badge {cls}">{}</span>"#, hero_state_label(state))
+}
+
+fn fmt_dt_bj(dt: &chrono::DateTime<chrono::Utc>) -> String {
+    dt.with_timezone(&beijing_offset()).format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+pub fn admin_accounts_setup_page(ctx: &AdminCtx<'_>, err: Option<&str>) -> String {
+    let mut body = render_alert(None, err);
+    let _ = write!(
+        body,
+        r#"<section class="card">
+  <div class="card-head"><h2>{}<span>尚未连接 OpenMU 数据库</span></h2><span class="badge badge-gray">未启用 OPENMU_PG_URL</span></div>
+  <p class="muted">OpenMU 官方 API 暂不提供账号列表、角色删除和账号删除接口。配置可选环境变量 <code>OPENMU_PG_URL</code> 后，即可在此直接：</p>
+  <ul style="margin:10px 0 14px;padding-left:20px;color:var(--text);font-size:0.9rem;display:grid;gap:6px">
+    <li>分页浏览、搜索所有游戏账号（支持按账号名、邮箱、旗下角色名搜索）</li>
+    <li>批量封禁 / 临时封禁 / 解封账号</li>
+    <li>编辑账号邮箱、安全码、仓库密码、扩展仓库、仓库金币、禁言时长与权限状态</li>
+    <li>深度管理游戏角色：等级、大师等级、转生、五维属性、金币、升级点、一键洗红名、一键回勇者大陆 / 传送任意地图坐标</li>
+    <li>安全删除游戏角色与整个游戏账号（强制离线校验 + 输入名称二次确认 + 清理孤儿仓库/背包 + 审计留痕）</li>
+    <li>一键解散战盟（解决盟主角色无法删除的问题）与强制踢下线（配合 <code>OPENMU_OPERATOR_KEY</code>）</li>
+  </ul>
+  <div class="alert alert-info" style="margin-bottom:0">{}<span>请在 Portainer 的 <code>openmu-portal</code> 堆栈中同时接入 OpenMU 数据库所在内部网络（如 <code>openmu_openmu-internal</code>），并添加环境变量 <code>OPENMU_PG_URL=postgres://postgres:你的数据库密码@openmu-postgres:5432/openmu</code> 后重新部署。</span></div>
+</section>"#,
+        icons::server(18),
+        icons::info(16)
+    );
+    admin_layout(ctx, &body)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn admin_accounts_page(
+    ctx: &AdminCtx<'_>,
+    stats: Option<&PgStats>,
+    rows: &[PgAccountRow],
+    total: i64,
+    search: &str,
+    state_filter: &str,
+    sort: &str,
+    page: i64,
+    page_size: i64,
+    ok: Option<&str>,
+    err: Option<&str>,
+) -> String {
+    let mut body = render_alert(ok, err);
+
+    if let Some(st) = stats {
+        let _ = write!(
+            body,
+            r#"<div class="grid grid-5" style="margin-bottom:18px">
+  <div class="stat-card"><div class="label">游戏账号总数{}</div><div class="value">{}</div><div class="sub">正常 {} · 封禁 {} · GM {}</div></div>
+  <div class="stat-card"><div class="label">游戏角色总数{}</div><div class="value green">{}</div><div class="sub">现有战盟 {} 个</div></div>
+  <div class="stat-card"><div class="label">今日新注册{}</div><div class="value gold">{}</div><div class="sub">北京时间当日</div></div>
+  <div class="stat-card"><div class="label">全服 WCoinC{}</div><div class="value" style="font-size:1.25rem">{}</div><div class="sub">玩家存档余额汇总</div></div>
+  <div class="stat-card"><div class="label">P 币 / 哥布林积分{}</div><div class="value amber" style="font-size:1.1rem">{}</div><div class="sub">哥布林: {}</div></div>
+</div>"#,
+            icons::users(14),
+            format_number(st.total_accounts),
+            st.active_accounts,
+            st.banned_accounts,
+            st.gm_accounts,
+            icons::sword(14),
+            format_number(st.total_characters),
+            st.total_guilds,
+            icons::plus(14),
+            st.today_registrations,
+            icons::coins(14),
+            format_number(st.total_wc_c),
+            icons::coins(14),
+            format_number(st.total_wc_p),
+            format_number(st.total_gp)
+        );
+    }
+
+    let _ = write!(
+        body,
+        r#"<section class="card">
+  <div class="card-head">
+    <h2>{}<span>游戏账号列表（共 {} 个）</span></h2>
+    <span class="badge badge-gray">第 {} 页</span>
+  </div>
+  <form method="get" action="/admin/accounts" class="inline-form" style="margin-bottom:12px">
+    <input type="text" name="q" value="{}" placeholder="搜索账号名 / 邮箱 / 旗下角色名">
+    <select name="state">
+      <option value=""{}>全部状态</option>
+      <option value="normal"{}>正常</option>
+      <option value="banned"{}>已封禁 / 临时封禁</option>
+      <option value="gm"{}>管理员 (GM)</option>
+      <option value="spectator"{}>观战</option>
+    </select>
+    <select name="sort">
+      <option value="reg_desc"{}>按注册时间（最新）</option>
+      <option value="seen_desc"{}>按最近登录（最新）</option>
+      <option value="chars_desc"{}>按角色数量（最多）</option>
+      <option value="login_asc"{}>按账号名 (A-Z)</option>
+    </select>
+    <button type="submit" class="btn btn-sm btn-primary">{}<span>筛选</span></button>
+    <a href="/admin/accounts" class="btn btn-sm">重置</a>
+  </form>
+  <div class="bulk-bar">
+    <span>已勾选 <strong id="bulk-selected-count" class="mono">0</strong> 个账号</span>
+    <div class="inline-form">
+      <form method="post" action="/admin/accounts/batch" style="margin:0" onsubmit="return prepareBulkIds(this,'unban')">
+        <input type="hidden" name="csrf" value="{}"><input type="hidden" name="ids" value=""><input type="hidden" name="action" value="unban">
+        <button type="submit" class="btn btn-sm">批量解封</button>
+      </form>
+      <form method="post" action="/admin/accounts/batch" style="margin:0" onsubmit="return prepareBulkIds(this,'tempban')" data-confirm-title="批量临时封禁" data-confirm="确认将勾选的账号全部设为临时封禁状态？" data-confirm-label="确认临时封禁">
+        <input type="hidden" name="csrf" value="{}"><input type="hidden" name="ids" value=""><input type="hidden" name="action" value="tempban">
+        <button type="submit" class="btn btn-sm">批量临时封禁</button>
+      </form>
+      <form method="post" action="/admin/accounts/batch" style="margin:0" onsubmit="return prepareBulkIds(this,'ban')" data-confirm-title="批量永久封禁" data-confirm="确认将勾选的账号全部永久封禁？已在线账号需在详情页踢下线后生效。" data-confirm-label="确认封禁">
+        <input type="hidden" name="csrf" value="{}"><input type="hidden" name="ids" value=""><input type="hidden" name="action" value="ban">
+        <button type="submit" class="btn btn-sm btn-danger">批量永久封禁</button>
+      </form>
+    </div>
+  </div>"#,
+        icons::shield(16),
+        format_number(total),
+        page,
+        esc(search),
+        if state_filter.is_empty() { " selected" } else { "" },
+        if state_filter == "normal" { " selected" } else { "" },
+        if state_filter == "banned" { " selected" } else { "" },
+        if state_filter == "gm" { " selected" } else { "" },
+        if state_filter == "spectator" { " selected" } else { "" },
+        if sort == "reg_desc" || sort.is_empty() { " selected" } else { "" },
+        if sort == "seen_desc" { " selected" } else { "" },
+        if sort == "chars_desc" { " selected" } else { "" },
+        if sort == "login_asc" { " selected" } else { "" },
+        icons::search(14),
+        esc(ctx.csrf),
+        esc(ctx.csrf),
+        esc(ctx.csrf)
+    );
+
+    if rows.is_empty() {
+        body.push_str(r#"<div class="empty">没有符合筛选条件的游戏账号。</div>"#);
+    } else {
+        body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="acc-list-cap" class="table-wrapper"><table><caption id="acc-list-cap">OpenMU 游戏账号全量分页列表</caption><thead><tr><th><input type="checkbox" aria-label="全选本页账号" onchange="toggleSelectAllCodes(this)"> 账号名</th><th>状态</th><th>邮箱</th><th>角色数 / 最高级</th><th>WCoinC / P / 哥布林</th><th>注册时间</th><th>最近登录</th><th>操作</th></tr></thead><tbody>"#);
+        for a in rows {
+            let enc_login = urlencoding::encode(&a.login_name);
+            let mail = if a.email.is_empty() { "-" } else { &a.email };
+            let _ = write!(
+                body,
+                r#"<tr>
+  <th class="mono"><label class="checkbox-line" style="font-weight:700"><input type="checkbox" class="code-row-check" value="{}" onchange="updateBulkCount()"><a href="/admin/accounts/{enc_login}">{}</a></label></th>
+  <td data-label="状态">{}</td>
+  <td data-label="邮箱" style="max-width:180px;word-break:break-all">{}</td>
+  <td data-label="角色" class="mono">{} 个 / Lv.{}</td>
+  <td data-label="币余额" class="mono">{} / {} / {}</td>
+  <td data-label="注册" class="mono">{}</td>
+  <td data-label="最近登录" class="mono">{}</td>
+  <td data-label="操作"><div class="actions-cell">
+    <a class="btn btn-sm btn-primary" href="/admin/accounts/{enc_login}">管理</a>
+    <a class="btn btn-sm" href="/admin/grants?prefill={enc_login}">资产</a>
+    <form method="post" action="/admin/accounts/{enc_login}/delete" style="margin:0" data-confirm-title="永久删除游戏账号" data-confirm="警告：将永久删除账号 {} 及其名下全部 {} 个角色、装备、背包与仓库，操作不可恢复！若未配置 Operator 密钥请先确认该账号已退出游戏。" data-confirm-match="{}" data-confirm-label="永久删除账号">
+      <input type="hidden" name="csrf" value="{}">
+      <input type="hidden" name="confirm_name" value="">
+      <button type="submit" class="btn btn-sm btn-danger">删除</button>
+    </form>
+  </div></td>
+</tr>"#,
+                a.id,
+                esc(&a.login_name),
+                account_state_code_badge(a.state),
+                esc(mail),
+                a.char_count,
+                a.max_level,
+                format_number(a.w_coin_c as i64),
+                format_number(a.w_coin_p as i64),
+                format_number(a.goblin_points as i64),
+                esc(&fmt_dt_bj(&a.registration_date)),
+                esc(&fmt_dt_bj(&a.last_seen_date)),
+                esc(&a.login_name),
+                a.char_count,
+                esc(&a.login_name),
+                esc(ctx.csrf)
+            );
+        }
+        body.push_str("</tbody></table></div>");
+    }
+
+    let total_pages = ((total + page_size - 1) / page_size).max(1);
+    let qs_base = format!(
+        "q={}&state={}&sort={}",
+        urlencoding::encode(search),
+        urlencoding::encode(state_filter),
+        urlencoding::encode(sort)
+    );
+    let prev_btn = if page > 1 {
+        format!(r#"<a class="btn btn-sm" href="/admin/accounts?{qs_base}&page={}">上一页</a>"#, page - 1)
+    } else {
+        String::new()
+    };
+    let next_btn = if page < total_pages {
+        format!(r#"<a class="btn btn-sm" href="/admin/accounts?{qs_base}&page={}">下一页</a>"#, page + 1)
+    } else {
+        String::new()
+    };
+    let _ = write!(
+        body,
+        r#"<div class="pagination"><span>第 {page} / {total_pages} 页 · 每页 {page_size} 条</span><div class="inline-form">{prev_btn}{next_btn}</div></div></section>"#
+    );
+    admin_layout(ctx, &body)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn admin_account_detail_page(
+    ctx: &AdminCtx<'_>,
+    acc: &PgAccountDetail,
+    chars: &[PgCharacterRow],
+    is_online: Option<Result<bool, &str>>,
+    ok: Option<&str>,
+    err: Option<&str>,
+) -> String {
+    let mut body = render_alert(ok, err);
+    let enc_login = urlencoding::encode(&acc.login_name);
+
+    let online_html = match is_online {
+        Some(Ok(true)) => format!(
+            r#"<span class="badge badge-green">游戏中在线</span>
+<form method="post" action="/admin/accounts/{enc_login}/disconnect" style="margin:0" data-confirm-title="强制踢下线" data-confirm="确认断开账号 {} 的当前游戏连接？" data-confirm-label="踢下线">
+  <input type="hidden" name="csrf" value="{}">
+  <button type="submit" class="btn btn-sm btn-danger">强制踢下线</button>
+</form>"#,
+            esc(&acc.login_name),
+            esc(ctx.csrf)
+        ),
+        Some(Ok(false)) => r#"<span class="badge badge-gray">当前离线</span>"#.to_string(),
+        Some(Err(e)) => format!(r#"<span class="badge badge-amber">在线检测异常：{}</span>"#, esc(e)),
+        None => r#"<span class="badge badge-gray">未配 Operator 密钥，修改前请确保已离线</span>"#.to_string(),
+    };
+
+    let chat_ban_str = match acc.chat_ban_until {
+        Some(dt) if dt > chrono::Utc::now() => format!("禁言至 {}", fmt_dt_bj(&dt)),
+        _ => "未禁言".to_string(),
+    };
+    let vault_money_str = acc
+        .vault_money
+        .map(|m| format_number(m as i64))
+        .unwrap_or_else(|| "未初始化".to_string());
+
+    let _ = write!(
+        body,
+        r#"<div class="page-head">
+  <div>
+    <h1>{}<span>账号：{}</span></h1>
+    <p>UUID：<span class="mono">{}</span></p>
+  </div>
+  <div class="inline-form">
+    {online_html}
+    <a class="btn btn-sm btn-primary" href="/admin/grants?prefill={enc_login}">发放 / 扣除商城币</a>
+    <a class="btn btn-sm" href="/admin/accounts">返回账号列表</a>
+  </div>
+</div>
+
+<div class="kv-grid" style="margin-bottom:18px">
+  <div class="kv-item"><div class="k">账号状态</div><div class="v">{}</div></div>
+  <div class="kv-item"><div class="k">WCoin (C) / WCoin (P) / 哥布林</div><div class="v mono">{} / {} / {}</div></div>
+  <div class="kv-item"><div class="k">仓库金币 (Zen)</div><div class="v mono">{vault_money_str}</div></div>
+  <div class="kv-item"><div class="k">禁言状态</div><div class="v">{}</div></div>
+  <div class="kv-item"><div class="k">注册时间（北京时间）</div><div class="v mono">{}</div></div>
+  <div class="kv-item"><div class="k">最近登录（北京时间）</div><div class="v mono">{}</div></div>
+</div>"#,
+        icons::shield(22),
+        esc(&acc.login_name),
+        acc.id,
+        account_state_code_badge(acc.state),
+        format_number(acc.w_coin_c as i64),
+        format_number(acc.w_coin_p as i64),
+        format_number(acc.goblin_points as i64),
+        esc(&chat_ban_str),
+        esc(&fmt_dt_bj(&acc.registration_date)),
+        esc(&fmt_dt_bj(&acc.last_seen_date))
+    );
+
+    // 账号名下角色列表
+    body.push_str(&format!(
+        r#"<section class="card"><div class="card-head"><h2>{}<span>旗下游戏角色（{} 个）</span></h2><span class="badge badge-gray">修改或删除前请确保账号已离线</span></div>"#,
+        icons::sword(16),
+        chars.len()
+    ));
+    if chars.is_empty() {
+        body.push_str(r#"<div class="empty">该账号下暂无游戏角色。</div>"#);
+    } else {
+        body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="acc-chars-cap" class="table-wrapper"><table><caption id="acc-chars-cap">该账号下的全部角色及战盟/坐标/操作</caption><thead><tr><th>角色名</th><th>职业</th><th>等级 / 大师 / 转生</th><th>状态 / 红名</th><th>金币 (Zen)</th><th>位置</th><th>战盟</th><th>操作</th></tr></thead><tbody>"#);
+        for ch in chars {
+            let enc_char = urlencoding::encode(&ch.name);
+            let money_s = ch.money.map(|m| format_number(m as i64)).unwrap_or_else(|| "-".to_string());
+            let guild_html = match (&ch.guild_name, ch.guild_id, ch.guild_status) {
+                (Some(gn), Some(gid), Some(2)) => format!(
+                    r#"<div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap"><span>{}</span><span class="badge badge-amber">盟主</span><form method="post" action="/admin/guilds/{gid}/disband" style="margin:0" data-confirm-title="解散战盟" data-confirm="确认永久解散战盟「{}」？解散后所有成员将退出该战盟，随后可删除盟主角色。" data-confirm-match="{}" data-confirm-label="确认解散"><input type="hidden" name="csrf" value="{}"><input type="hidden" name="confirm_name" value=""><input type="hidden" name="back" value="/admin/accounts/{enc_login}"><button type="submit" class="btn btn-sm btn-danger">解散</button></form></div>"#,
+                    esc(gn),
+                    esc(gn),
+                    esc(gn),
+                    esc(ctx.csrf)
+                ),
+                (Some(gn), _, Some(st)) => format!("{} <span class=\"badge badge-gray\">{}</span>", esc(gn), guild_position_label(st)),
+                _ => "-".to_string(),
+            };
+            let _ = write!(
+                body,
+                r#"<tr>
+  <th><a href="/admin/characters/{}">{}</a><div class="sub">槽位 {}</div></th>
+  <td data-label="职业">{}</td>
+  <td data-label="等级" class="mono">Lv.{} / M.{} / {}转</td>
+  <td data-label="状态"><div style="display:flex;gap:4px;flex-wrap:wrap">{}{}</div><div class="sub">PK: {}</div></td>
+  <td data-label="金币" class="mono">{money_s}</td>
+  <td data-label="位置">{} ({}, {})</td>
+  <td data-label="战盟">{guild_html}</td>
+  <td data-label="操作"><div class="actions-cell">
+    <a class="btn btn-sm btn-primary" href="/admin/characters/{}">编辑</a>
+    <a class="btn btn-sm" href="/characters/{enc_char}" target="_blank" rel="noopener">装备</a>
+    <form method="post" action="/admin/characters/{}/clear-pk" style="margin:0"><input type="hidden" name="csrf" value="{}"><input type="hidden" name="back" value="/admin/accounts/{enc_login}"><button type="submit" class="btn btn-sm">洗红</button></form>
+    <form method="post" action="/admin/characters/{}/move-lorencia" style="margin:0"><input type="hidden" name="csrf" value="{}"><input type="hidden" name="back" value="/admin/accounts/{enc_login}"><button type="submit" class="btn btn-sm">回城</button></form>
+    <form method="post" action="/admin/characters/{}/delete" style="margin:0" data-confirm-title="永久删除游戏角色" data-confirm="警告：将永久删除角色「{}」及其全部穿戴装备、背包物品、技能、任务与好友记录，不可恢复！" data-confirm-match="{}" data-confirm-label="永久删除角色">
+      <input type="hidden" name="csrf" value="{}"><input type="hidden" name="confirm_name" value=""><input type="hidden" name="back" value="/admin/accounts/{enc_login}">
+      <button type="submit" class="btn btn-sm btn-danger">删除</button>
+    </form>
+  </div></td>
+</tr>"#,
+                ch.id,
+                esc(&ch.name),
+                ch.character_slot,
+                esc(&class_name_zh(&ch.class_name)),
+                ch.level,
+                ch.master_level,
+                ch.resets,
+                char_status_badge(ch.character_status),
+                hero_state_badge(ch.hero_state),
+                ch.pk_count,
+                esc(&map_name_zh(ch.map_name.as_deref())),
+                ch.position_x,
+                ch.position_y,
+                ch.id,
+                ch.id,
+                esc(ctx.csrf),
+                ch.id,
+                esc(ctx.csrf),
+                ch.id,
+                esc(&ch.name),
+                esc(&ch.name),
+                esc(ctx.csrf)
+            );
+        }
+        body.push_str("</tbody></table></div>");
+    }
+    body.push_str("</section>");
+
+    // 账号属性编辑 + 密码重置 + 危险区
+    let vault_money_input = if let Some(m) = acc.vault_money {
+        format!(
+            r#"<div class="field"><label for="acc_vmoney">仓库金币 (Zen)</label><input type="number" id="acc_vmoney" name="vault_money" min="0" max="2000000000" value="{m}"></div>"#
+        )
+    } else {
+        r#"<div class="field"><label>仓库金币 (Zen)</label><input type="text" value="未初始化仓库" disabled></div>"#.to_string()
+    };
+
+    let pwd_reset_card = if ctx.has_operator_key {
+        format!(
+            r#"<section class="card">
+  <div class="card-head"><h2>{}<span>重置账号密码</span></h2></div>
+  <p class="muted">通过 OpenMU Operator API 写入 BCrypt 密码哈希（要求账号当前离线）。</p>
+  <form method="post" action="/admin/accounts/{enc_login}/reset-password" data-confirm-title="重置账号密码" data-confirm="确认重置账号 {} 的游戏密码？" data-confirm-label="确认重置">
+    <input type="hidden" name="csrf" value="{}">
+    <div class="field"><label for="rp_new_pwd">新密码（3～20 位可见英文字符）</label><input type="password" id="rp_new_pwd" name="new_password" minlength="3" maxlength="20" required autocomplete="new-password"></div>
+    <button type="submit" class="btn btn-primary btn-block">执行重置密码</button>
+  </form>
+</section>"#,
+            icons::key(16),
+            esc(&acc.login_name),
+            esc(ctx.csrf)
+        )
+    } else {
+        format!(
+            r#"<section class="card"><div class="card-head"><h2>{}<span>重置账号密码</span></h2></div><div class="alert alert-info" style="margin-bottom:0">{}<span>配置可选环境变量 <code>OPENMU_OPERATOR_KEY</code> 后可在此一键安全重置离线账号密码。</span></div></section>"#,
+            icons::key(16),
+            icons::info(16)
+        )
+    };
+
+    let _ = write!(
+        body,
+        r#"<div class="grid grid-2">
+  <section class="card">
+    <div class="card-head"><h2>{}<span>编辑账号属性</span></h2></div>
+    <p class="muted">在线玩家退出游戏时可能会回写覆盖存档，建议先踢下线后再保存。</p>
+    <form method="post" action="/admin/accounts/{enc_login}/update">
+      <input type="hidden" name="csrf" value="{}">
+      <div class="form-row">
+        <div class="field"><label for="acc_state">账号状态 / 权限</label><select id="acc_state" name="state">
+          <option value="0"{}>正常</option>
+          <option value="1"{}>观战</option>
+          <option value="2"{}>管理员 (GM)</option>
+          <option value="3"{}>隐身管理员</option>
+          <option value="4"{}>永久封禁</option>
+          <option value="5"{}>临时封禁</option>
+        </select></div>
+        <div class="field"><label for="acc_chatban">禁言操作</label><select id="acc_chatban" name="chat_ban_action">
+          <option value="keep">保持当前状态</option>
+          <option value="clear">解除禁言</option>
+          <option value="1h">禁言 1 小时</option>
+          <option value="24h">禁言 24 小时</option>
+          <option value="7d">禁言 7 天</option>
+          <option value="30d">禁言 30 天</option>
+        </select></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label for="acc_email">电子邮箱</label><input type="text" id="acc_email" name="email" value="{}" maxlength="120"></div>
+        <div class="field"><label for="acc_lang">语言代码</label><input type="text" id="acc_lang" name="language_iso_code" value="{}" maxlength="3" placeholder="zh / en"></div>
+      </div>
+      <div class="form-row">
+        <div class="field"><label for="acc_sec">安全码（删角/踢人）</label><input type="text" id="acc_sec" name="security_code" value="{}" maxlength="20"></div>
+        <div class="field"><label for="acc_vpwd">仓库密码</label><input type="text" id="acc_vpwd" name="vault_password" value="{}" maxlength="20"></div>
+      </div>
+      <div class="form-row" style="align-items:end">
+        {vault_money_input}
+        <div class="field" style="margin-bottom:8px"><label class="checkbox-line"><input type="checkbox" name="is_vault_extended" value="1"{}> 已开启扩展仓库</label></div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">保存账号属性</button>
+    </form>
+  </section>
+
+  <div style="display:grid;gap:18px;align-content:start">
+    {pwd_reset_card}
+    <section class="card danger-zone">
+      <div class="card-head"><h2 style="color:#fca5a5">{}<span>危险操作：永久删除账号</span></h2></div>
+      <p class="muted">将从 OpenMU PostgreSQL 永久删除账号 <strong>{}</strong> 及名下全部 <strong>{}</strong> 个角色、穿戴装备、背包、仓库、邮件与商城发放记录，<strong>无法撤销</strong>。若账号下有战盟盟主角色，请先在上方点击「解散」。</p>
+      <form method="post" action="/admin/accounts/{enc_login}/delete" data-confirm-title="永久删除游戏账号" data-confirm="此操作不可恢复！将彻底删除账号 {} 及全部 {} 个角色与物品数据。" data-confirm-match="{}" data-confirm-label="我确认永久删除">
+        <input type="hidden" name="csrf" value="{}">
+        <input type="hidden" name="confirm_name" value="">
+        <button type="submit" class="btn btn-danger btn-block">{}<span>永久删除该账号</span></button>
+      </form>
+    </section>
+  </div>
+</div>"#,
+        icons::settings(16),
+        esc(ctx.csrf),
+        if acc.state == 0 { " selected" } else { "" },
+        if acc.state == 1 { " selected" } else { "" },
+        if acc.state == 2 { " selected" } else { "" },
+        if acc.state == 3 { " selected" } else { "" },
+        if acc.state == 4 { " selected" } else { "" },
+        if acc.state == 5 { " selected" } else { "" },
+        esc(&acc.email),
+        esc(&acc.language_iso_code),
+        esc(&acc.security_code),
+        esc(&acc.vault_password),
+        if acc.is_vault_extended { " checked" } else { "" },
+        icons::trash(16),
+        esc(&acc.login_name),
+        chars.len(),
+        esc(&acc.login_name),
+        chars.len(),
+        esc(&acc.login_name),
+        esc(ctx.csrf),
+        icons::trash(15)
+    );
+
+    admin_layout(ctx, &body)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn admin_character_edit_page(
+    ctx: &AdminCtx<'_>,
+    ch: &PgCharacterDetail,
+    stats: &PgCharacterStats,
+    maps: &[PgMapOption],
+    is_online: Option<Result<bool, &str>>,
+    ok: Option<&str>,
+    err: Option<&str>,
+) -> String {
+    let mut body = render_alert(ok, err);
+    let enc_login = urlencoding::encode(&ch.login_name);
+    let enc_name = urlencoding::encode(&ch.name);
+
+    let online_badge = match is_online {
+        Some(Ok(true)) => r#"<span class="badge badge-green">所属账号在线中（请先踢下线再保存）</span>"#.to_string(),
+        Some(Ok(false)) => r#"<span class="badge badge-gray">所属账号离线</span>"#.to_string(),
+        Some(Err(e)) => format!(r#"<span class="badge badge-amber">在线检测异常：{}</span>"#, esc(e)),
+        None => r#"<span class="badge badge-gray">请确认玩家已下线</span>"#.to_string(),
+    };
+
+    let mut map_opts = String::new();
+    for m in maps {
+        let sel = if ch.current_map_id == Some(m.id) { " selected" } else { "" };
+        let _ = write!(
+            map_opts,
+            r#"<option value="{}"{sel}>#{} {}</option>"#,
+            m.id,
+            m.number,
+            esc(&map_name_zh(Some(&m.name)))
+        );
+    }
+
+    let money_input = if let Some(m) = ch.money {
+        format!(r#"<input type="number" id="ch_money" name="money" min="0" max="2000000000" value="{m}">"#)
+    } else {
+        r#"<input type="text" value="未初始化背包" disabled>"#.to_string()
+    };
+
+    let _ = write!(
+        body,
+        r#"<div class="page-head">
+  <div>
+    <h1>{}<span>角色管理：{}</span></h1>
+    <p>{} · 所属账号：<a href="/admin/accounts/{enc_login}"><strong>{}</strong></a> · 槽位 {} · 创建时间 <span class="mono">{}</span></p>
+  </div>
+  <div class="inline-form">
+    {online_badge}
+    <a class="btn btn-sm" href="/characters/{enc_name}" target="_blank" rel="noopener">查看装备页</a>
+    <a class="btn btn-sm" href="/admin/accounts/{enc_login}">返回账号详情</a>
+  </div>
+</div>
+
+<section class="card">
+  <div class="card-head">
+    <h2>{}<span>快捷操作</span></h2>
+    <div class="inline-form">
+      <form method="post" action="/admin/characters/{}/clear-pk" style="margin:0">
+        <input type="hidden" name="csrf" value="{}"><input type="hidden" name="back" value="/admin/characters/{}">
+        <button type="submit" class="btn btn-sm btn-primary">一键洗红名</button>
+      </form>
+      <form method="post" action="/admin/characters/{}/move-lorencia" style="margin:0">
+        <input type="hidden" name="csrf" value="{}"><input type="hidden" name="back" value="/admin/characters/{}">
+        <button type="submit" class="btn btn-sm">一键回勇者大陆 (125,125)</button>
+      </form>
+    </div>
+  </div>
+  <div class="kv-grid">
+    <div class="kv-item"><div class="k">经验值 (EXP)</div><div class="v mono">{}</div></div>
+    <div class="kv-item"><div class="k">大师经验值</div><div class="v mono">{}</div></div>
+    <div class="kv-item"><div class="k">当前位置</div><div class="v">{} ({}, {})</div></div>
+    <div class="kv-item"><div class="k">战盟</div><div class="v">{}</div></div>
+  </div>
+</section>
+
+<section class="card">
+  <div class="card-head"><h2>{}<span>编辑角色属性、状态与坐标</span></h2></div>
+  <form method="post" action="/admin/characters/{}/update">
+    <input type="hidden" name="csrf" value="{}">
+    <h3 style="margin:0 0 10px;font-size:0.95rem;color:var(--muted)">身份、状态与背包</h3>
+    <div class="form-row">
+      <div class="field"><label for="ch_status">角色状态</label><select id="ch_status" name="character_status">
+        <option value="0"{}>正常</option>
+        <option value="1"{}>已封禁</option>
+        <option value="32"{}>管理员 (GM 图标)</option>
+      </select></div>
+      <div class="field"><label for="ch_hero">红名 / 英雄状态</label><select id="ch_hero" name="hero_state">
+        <option value="0"{}>新手</option>
+        <option value="1"{}>英雄</option>
+        <option value="2"{}>微光英雄</option>
+        <option value="3"{}>正常</option>
+        <option value="4"{}>红名警告</option>
+        <option value="5"{}>一阶红名</option>
+        <option value="6"{}>二阶恶人</option>
+      </select></div>
+      <div class="field"><label for="ch_pk">PK 击杀数</label><input type="number" id="ch_pk" name="pk_count" min="0" max="999999" value="{}"></div>
+      <div class="field"><label for="ch_inv_ext">扩展背包页数 (0-4)</label><input type="number" id="ch_inv_ext" name="inventory_extensions" min="0" max="4" value="{}"></div>
+      <div class="field"><label for="ch_money">背包金币 (Zen)</label>{money_input}</div>
+    </div>
+
+    <h3 style="margin:14px 0 10px;font-size:0.95rem;color:var(--muted)">地图位置传送</h3>
+    <div class="form-row">
+      <div class="field" style="grid-column:span 2"><label for="ch_map">所在地图</label><select id="ch_map" name="current_map_id">{map_opts}</select></div>
+      <div class="field"><label for="ch_px">坐标 X (0-255)</label><input type="number" id="ch_px" name="position_x" min="0" max="255" value="{}"></div>
+      <div class="field"><label for="ch_py">坐标 Y (0-255)</label><input type="number" id="ch_py" name="position_y" min="0" max="255" value="{}"></div>
+    </div>
+
+    <h3 style="margin:14px 0 10px;font-size:0.95rem;color:var(--muted)">等级、转生与自由点数</h3>
+    <div class="form-row">
+      <div class="field"><label for="ch_lv">等级 (1-400)</label><input type="number" id="ch_lv" name="level" min="1" max="400" value="{}"></div>
+      <div class="field"><label for="ch_mlv">大师等级 (0-400)</label><input type="number" id="ch_mlv" name="master_level" min="0" max="400" value="{}"></div>
+      <div class="field"><label for="ch_rs">转生次数</label><input type="number" id="ch_rs" name="resets" min="0" max="100000" value="{}"></div>
+      <div class="field"><label for="ch_pts">未分配升级点</label><input type="number" id="ch_pts" name="level_up_points" min="0" max="500000" value="{}"></div>
+      <div class="field"><label for="ch_mpts">未分配大师点</label><input type="number" id="ch_mpts" name="master_level_up_points" min="0" max="10000" value="{}"></div>
+    </div>
+
+    <h3 style="margin:14px 0 10px;font-size:0.95rem;color:var(--muted)">基础五维属性</h3>
+    <div class="form-row">
+      <div class="field"><label for="st_str">力量</label><input type="number" id="st_str" name="strength" min="0" max="65535" value="{}"></div>
+      <div class="field"><label for="st_agi">敏捷</label><input type="number" id="st_agi" name="agility" min="0" max="65535" value="{}"></div>
+      <div class="field"><label for="st_vit">体力</label><input type="number" id="st_vit" name="vitality" min="0" max="65535" value="{}"></div>
+      <div class="field"><label for="st_ene">智力</label><input type="number" id="st_ene" name="energy" min="0" max="65535" value="{}"></div>
+      <div class="field"><label for="st_cmd">统率</label><input type="number" id="st_cmd" name="leadership" min="0" max="65535" value="{}"></div>
+    </div>
+
+    <button type="submit" class="btn btn-primary btn-block">保存角色修改</button>
+  </form>
+</section>
+
+<section class="card danger-zone">
+  <div class="card-head"><h2 style="color:#fca5a5">{}<span>危险操作：永久删除角色</span></h2></div>
+  <p class="muted">将永久删除角色 <strong>{}</strong> 及全部穿戴装备、背包物品、技能、任务与好友记录，操作不可恢复。若该角色为战盟盟主，请先返回账号详情页解散战盟。</p>
+  <form method="post" action="/admin/characters/{}/delete" data-confirm-title="永久删除游戏角色" data-confirm="此操作不可恢复！将彻底删除角色「{}」的所有数据。" data-confirm-match="{}" data-confirm-label="我确认永久删除">
+    <input type="hidden" name="csrf" value="{}">
+    <input type="hidden" name="confirm_name" value="">
+    <input type="hidden" name="back" value="/admin/accounts/{enc_login}">
+    <button type="submit" class="btn btn-danger btn-block">{}<span>永久删除该角色</span></button>
+  </form>
+</section>"#,
+        icons::sword(22),
+        esc(&ch.name),
+        esc(&class_name_zh(&ch.class_name)),
+        esc(&ch.login_name),
+        ch.character_slot,
+        esc(&fmt_dt_bj(&ch.create_date)),
+        icons::settings(16),
+        ch.id,
+        esc(ctx.csrf),
+        ch.id,
+        ch.id,
+        esc(ctx.csrf),
+        ch.id,
+        format_number(ch.experience),
+        format_number(ch.master_experience),
+        esc(&map_name_zh(ch.map_name.as_deref())),
+        ch.position_x,
+        ch.position_y,
+        esc(ch.guild_name.as_deref().unwrap_or("无战盟")),
+        icons::settings(16),
+        ch.id,
+        esc(ctx.csrf),
+        if ch.character_status == 0 { " selected" } else { "" },
+        if ch.character_status == 1 { " selected" } else { "" },
+        if ch.character_status == 32 { " selected" } else { "" },
+        if ch.hero_state == 0 { " selected" } else { "" },
+        if ch.hero_state == 1 { " selected" } else { "" },
+        if ch.hero_state == 2 { " selected" } else { "" },
+        if ch.hero_state == 3 { " selected" } else { "" },
+        if ch.hero_state == 4 { " selected" } else { "" },
+        if ch.hero_state == 5 { " selected" } else { "" },
+        if ch.hero_state == 6 { " selected" } else { "" },
+        ch.pk_count,
+        ch.inventory_extensions,
+        ch.position_x,
+        ch.position_y,
+        stats.level,
+        stats.master_level,
+        stats.resets,
+        ch.level_up_points,
+        ch.master_level_up_points,
+        stats.strength,
+        stats.agility,
+        stats.vitality,
+        stats.energy,
+        stats.leadership,
+        icons::trash(16),
+        esc(&ch.name),
+        ch.id,
+        esc(&ch.name),
+        esc(&ch.name),
+        esc(ctx.csrf),
+        icons::trash(15)
+    );
+
+    admin_layout(ctx, &body)
 }

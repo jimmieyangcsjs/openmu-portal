@@ -4,6 +4,7 @@ mod handlers;
 mod i18n;
 mod icons;
 mod openmu;
+mod pg;
 mod security;
 mod views;
 
@@ -23,6 +24,7 @@ use crate::config::Config;
 use crate::db::Db;
 use crate::handlers::AppState;
 use crate::openmu::OpenMuClient;
+use crate::pg::OpenMuPg;
 use crate::security::{CaptchaStore, RateLimiter};
 
 #[tokio::main]
@@ -57,18 +59,31 @@ async fn main() {
         }
     };
 
+    let pg = match cfg.openmu_pg_url.as_deref() {
+        Some(url) => match OpenMuPg::connect_lazy(url) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                tracing::error!("OpenMU PostgreSQL 连接池初始化失败：{e}");
+                None
+            }
+        },
+        None => None,
+    };
+
     let listen_addr = cfg.listen_addr;
     tracing::info!(
-        "OpenMU 玩家门户启动中：监听 {listen_addr}，对接 {}，余额密钥={}，运维密钥={}",
+        "OpenMU 玩家门户启动中：监听 {listen_addr}，对接 {}，余额密钥={}，运维密钥={}，数据库直连={}",
         cfg.openmu_api_base,
         if openmu.has_cashshop_balance_key() { "已启用" } else { "未配置" },
-        if openmu.has_operator_key() { "已启用" } else { "未配置" }
+        if openmu.has_operator_key() { "已启用" } else { "未配置" },
+        if pg.is_some() { "已启用" } else { "未配置" }
     );
 
     let state = Arc::new(AppState {
         cfg,
         db,
         openmu,
+        pg,
         limiter: RateLimiter::new(),
         captcha: CaptchaStore::default(),
         account_cache: Mutex::new(HashMap::new()),
@@ -113,7 +128,21 @@ async fn main() {
         // 4. 资产发放与查询
         .route("/admin/grants", get(handlers::admin_grants_get))
         .route("/admin/grant", post(handlers::admin_manual_grant_post))
-        // 5. 玩家与实时运维
+        // 5. 账号与角色深度管理（需 OPENMU_PG_URL）
+        .route("/admin/accounts", get(handlers::admin_accounts_get))
+        .route("/admin/accounts/batch", post(handlers::admin_accounts_batch_post))
+        .route("/admin/accounts/{login}", get(handlers::admin_account_detail_get))
+        .route("/admin/accounts/{login}/update", post(handlers::admin_account_update_post))
+        .route("/admin/accounts/{login}/disconnect", post(handlers::admin_account_disconnect_post))
+        .route("/admin/accounts/{login}/reset-password", post(handlers::admin_account_reset_pwd_post))
+        .route("/admin/accounts/{login}/delete", post(handlers::admin_account_delete_post))
+        .route("/admin/characters/{id}", get(handlers::admin_character_edit_get))
+        .route("/admin/characters/{id}/update", post(handlers::admin_character_update_post))
+        .route("/admin/characters/{id}/clear-pk", post(handlers::admin_character_clear_pk_post))
+        .route("/admin/characters/{id}/move-lorencia", post(handlers::admin_character_move_lorencia_post))
+        .route("/admin/characters/{id}/delete", post(handlers::admin_character_delete_post))
+        .route("/admin/guilds/{id}/disband", post(handlers::admin_guild_disband_post))
+        // 6. 玩家与实时运维
         .route("/admin/players", get(handlers::admin_players_get))
         .route("/admin/players/broadcast", post(handlers::admin_broadcast_post))
         .route("/admin/players/state", post(handlers::admin_player_state_post))

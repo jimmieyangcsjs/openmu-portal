@@ -87,6 +87,50 @@ pub fn account_state_label(state: &str) -> &'static str {
     }
 }
 
+pub fn account_state_code_label(state: i32) -> &'static str {
+    match state {
+        0 => "正常",
+        1 => "观战",
+        2 => "管理员 (GM)",
+        3 => "隐身管理员",
+        4 => "永久封禁",
+        5 => "临时封禁",
+        _ => "未知",
+    }
+}
+
+pub fn character_status_label(status: i32) -> &'static str {
+    match status {
+        0 => "正常",
+        1 => "已封禁",
+        32 => "管理员 (GM)",
+        _ => "未知",
+    }
+}
+
+pub fn hero_state_label(state: i32) -> &'static str {
+    match state {
+        0 => "新手",
+        1 => "英雄",
+        2 => "微光英雄",
+        3 => "正常",
+        4 => "红名警告",
+        5 => "一阶红名",
+        6 => "二阶恶人",
+        _ => "正常",
+    }
+}
+
+pub fn guild_position_label(pos: i16) -> &'static str {
+    match pos {
+        1 => "成员",
+        2 => "战盟盟主",
+        3 => "战斗队长",
+        4 => "副盟主",
+        _ => "无",
+    }
+}
+
 pub fn class_name_zh(name: &str) -> String {
     let mapped = match name {
         "Dark Wizard" => "魔法师",

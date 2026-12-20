@@ -667,6 +667,32 @@ impl OpenMuClient {
         }
         Ok(())
     }
+
+    pub async fn disconnect_account(&self, login_name: &str) -> Result<bool, String> {
+        let Some(ref key) = self.operator_key else {
+            return Err("未配置 OPENMU_OPERATOR_KEY。".to_string());
+        };
+        let encoded = urlencoding::encode(login_name);
+        let url = format!("{}/api/players/{encoded}/disconnect", self.root_url);
+        let resp = self
+            .http
+            .post(url)
+            .header("X-Api-Key", key)
+            .send()
+            .await
+            .map_err(|e| format!("强制踢下线失败：{e}"))?;
+        if !resp.status().is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            return Err(format!("强制踢下线失败：{text}"));
+        }
+        #[derive(Deserialize)]
+        struct DisconnectResp {
+            #[serde(default)]
+            disconnected: bool,
+        }
+        let body = resp.json::<DisconnectResp>().await.ok();
+        Ok(body.map(|b| b.disconnected).unwrap_or(true))
+    }
 }
 
 fn format_http_err(action: &str, status: StatusCode) -> String {

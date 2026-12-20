@@ -21,6 +21,8 @@ pub struct Config {
     pub openmu_cashshop_key: Option<String>,
     /// 可选：Operator 角色的 API 密钥，用于后台全服公告、在线检测、封禁/解封与重置密码
     pub openmu_operator_key: Option<String>,
+    /// 可选：OpenMU PostgreSQL 连接串，用于后台完整账号/角色查询、编辑与安全删除
+    pub openmu_pg_url: Option<String>,
     pub openmu_timeout_secs: u64,
 
     /// 兑换码管理员密码（明文仅从环境变量读取，内存中以 SHA-256 摘要做常量时间比对）
@@ -68,6 +70,7 @@ impl Config {
         let openmu_api_key = env_required("OPENMU_API_KEY")?;
         let openmu_cashshop_key = env_opt("OPENMU_CASHSHOP_KEY");
         let openmu_operator_key = env_opt("OPENMU_OPERATOR_KEY");
+        let openmu_pg_url = env_opt("OPENMU_PG_URL");
         let openmu_timeout_secs: u64 = env_or("OPENMU_TIMEOUT_SECS", "10")
             .parse()
             .unwrap_or(10)
@@ -105,6 +108,7 @@ impl Config {
             openmu_api_key,
             openmu_cashshop_key,
             openmu_operator_key,
+            openmu_pg_url,
             openmu_timeout_secs,
             admin_password,
             session_secret: session_secret_str.into_bytes(),

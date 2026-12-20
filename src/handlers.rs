@@ -14,6 +14,9 @@ use crate::db::{CodeFilter, CreateBatchParams, Db, EffectiveSettings};
 use crate::openmu::{
     GrantOutcome, LoginOutcome, OpenMuClient, PasswordChangeOutcome, RegisterOutcome, WebsiteAccount,
 };
+use crate::pg::{
+    AccountListFilter, OpenMuPg, PgCharacterStats, UpdateAccountParams, UpdateCharacterParams,
+};
 use crate::security::{
     constant_time_str_eq, new_random_hex, now_unix, sign_token, validate_email, validate_login_name,
     validate_password, verify_token, AdminSession, CaptchaStore, PlayerSession, RateLimiter,
@@ -29,6 +32,7 @@ pub struct AppState {
     pub cfg: Config,
     pub db: Db,
     pub openmu: OpenMuClient,
+    pub pg: Option<OpenMuPg>,
     pub limiter: RateLimiter,
     pub captcha: CaptchaStore,
     pub account_cache: Mutex<HashMap<String, (WebsiteAccount, Instant)>>,
@@ -229,6 +233,7 @@ fn make_admin_ctx<'a>(
         uncertain_count,
         has_cashshop_key: state.openmu.has_cashshop_balance_key(),
         has_operator_key: state.openmu.has_operator_key(),
+        has_pg: state.pg.is_some(),
     }
 }
 
@@ -1289,6 +1294,7 @@ pub async fn admin_retry_log_post(
 // 4. 资产发放与查询
 #[derive(Deserialize, Default)]
 pub struct AdminGrantsQuery {
+    pub prefill: Option<String>,
     pub login: Option<String>,
     pub ok: Option<String>,
     pub err: Option<String>,
@@ -1304,7 +1310,8 @@ pub async fn admin_grants_get(
     };
     let (settings, stats_res) = tokio::join!(state.db.get_effective_settings(&state.cfg), state.db.get_stats());
     let stats = stats_res.unwrap_or_default();
-    let lookup_login = q.login.as_deref().unwrap_or("").trim();
+    let prefill_login = q.prefill.as_deref().unwrap_or("").trim();
+    let lookup_login = q.login.as_deref().or(q.prefill.as_deref()).unwrap_or("").trim();
     let lookup_res = if !lookup_login.is_empty() && state.openmu.has_cashshop_balance_key() {
         Some(state.openmu.cash_shop_summary(lookup_login).await)
     } else {
@@ -1320,6 +1327,7 @@ pub async fn admin_grants_get(
     );
     Html(views::admin_grants_page(
         &ctx,
+        prefill_login,
         lookup_login,
         lookup_res.as_ref().map(|r| r.as_ref().map(|o| o.as_ref()).map_err(|s| s.as_str())),
         q.ok.as_deref(),
@@ -1851,4 +1859,691 @@ pub async fn admin_audit_get(
         stats.uncertain_logs,
     );
     Html(views::admin_audit_page(&ctx, &logs_res.unwrap_or_default(), search)).into_response()
+}
+
+// === 8. 游戏账号与角色深度管理（需配置 OPENMU_PG_URL） ===
+
+fn safe_admin_back(back: &str, fallback: &str) -> String {
+    if back.starts_with("/admin/") && !back.starts_with("//") && !back.contains('\\') {
+        back.to_string()
+    } else {
+        fallback.to_string()
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct AdminAccountsQuery {
+    pub q: Option<String>,
+    pub state: Option<String>,
+    pub sort: Option<String>,
+    pub page: Option<i64>,
+    pub ok: Option<String>,
+    pub err: Option<String>,
+}
+
+pub async fn admin_accounts_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<AdminAccountsQuery>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    let (settings, db_stats_res) =
+        tokio::join!(state.db.get_effective_settings(&state.cfg), state.db.get_stats());
+    let db_stats = db_stats_res.unwrap_or_default();
+    let ctx = make_admin_ctx(
+        &state,
+        &settings,
+        "accounts",
+        "账号与角色管理",
+        &admin_sess.csrf,
+        db_stats.uncertain_logs,
+    );
+    let Some(ref pg) = state.pg else {
+        return Html(views::admin_accounts_setup_page(&ctx, q.err.as_deref())).into_response();
+    };
+
+    let search = q.q.as_deref().unwrap_or("");
+    let state_filter = q.state.as_deref().unwrap_or("");
+    let sort = q.sort.as_deref().unwrap_or("reg_desc");
+    let page = q.page.unwrap_or(1).max(1);
+    let page_size = 25i64;
+    let filter = AccountListFilter {
+        search,
+        state_filter,
+        sort,
+        page,
+        page_size,
+    };
+
+    let (pg_stats_res, list_res) = tokio::join!(pg.get_stats(), pg.list_accounts(&filter));
+    let mut err_msg = q.err.clone();
+    let (rows, total) = match list_res {
+        Ok(v) => v,
+        Err(e) => {
+            if err_msg.is_none() {
+                err_msg = Some(e);
+            }
+            (vec![], 0)
+        }
+    };
+    Html(views::admin_accounts_page(
+        &ctx,
+        pg_stats_res.ok().as_ref(),
+        &rows,
+        total,
+        search,
+        state_filter,
+        sort,
+        page,
+        page_size,
+        q.ok.as_deref(),
+        err_msg.as_deref(),
+    ))
+    .into_response()
+}
+
+pub async fn admin_accounts_batch_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Form(form): Form<BatchCodesForm>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg("/admin/accounts", "err", "请求校验失败。");
+    }
+    let Some(ref pg) = state.pg else {
+        return redirect_with_msg("/admin/accounts", "err", "未配置 OPENMU_PG_URL。");
+    };
+    let ids: Vec<Uuid> = form
+        .ids
+        .split(',')
+        .filter_map(|s| Uuid::parse_str(s.trim()).ok())
+        .take(200)
+        .collect();
+    if ids.is_empty() {
+        return redirect_with_msg("/admin/accounts", "err", "请先勾选至少一个账号。");
+    }
+    let (new_state, label) = match form.action.as_str() {
+        "unban" => (0i32, "解封"),
+        "ban" => (4i32, "永久封禁"),
+        "tempban" => (5i32, "临时封禁"),
+        _ => return redirect_with_msg("/admin/accounts", "err", "未知的批量操作。"),
+    };
+    let ip = client_ip(&state, &headers, addr);
+    match pg.batch_set_account_state(&ids, new_state).await {
+        Ok(n) => {
+            state
+                .db
+                .log_audit(&format!("批量{label}账号"), &format!("{n} 个账号"), "", &ip)
+                .await;
+            redirect_with_msg("/admin/accounts", "ok", &format!("已批量{label} {n} 个账号。"))
+        }
+        Err(e) => redirect_with_msg("/admin/accounts", "err", &e),
+    }
+}
+
+pub async fn admin_account_detail_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(login): Path<String>,
+    Query(q): Query<FlashQuery>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    let (settings, db_stats_res) =
+        tokio::join!(state.db.get_effective_settings(&state.cfg), state.db.get_stats());
+    let db_stats = db_stats_res.unwrap_or_default();
+    let title = format!("账号管理 - {login}");
+    let ctx = make_admin_ctx(
+        &state,
+        &settings,
+        "accounts",
+        &title,
+        &admin_sess.csrf,
+        db_stats.uncertain_logs,
+    );
+    let Some(ref pg) = state.pg else {
+        return Html(views::admin_accounts_setup_page(&ctx, None)).into_response();
+    };
+    let detail = match pg.get_account_detail(&login).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return redirect_with_msg("/admin/accounts", "err", &format!("未找到账号 {login}。")),
+        Err(e) => return redirect_with_msg("/admin/accounts", "err", &e),
+    };
+    let online_res = if state.openmu.has_operator_key() {
+        Some(state.openmu.is_account_online(&detail.0.login_name).await)
+    } else {
+        None
+    };
+    Html(views::admin_account_detail_page(
+        &ctx,
+        &detail.0,
+        &detail.1,
+        online_res.as_ref().map(|r| r.as_ref().copied().map_err(|s| s.as_str())),
+        q.ok.as_deref(),
+        q.err.as_deref(),
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct UpdateAccountForm {
+    pub csrf: String,
+    pub state: i32,
+    #[serde(default)]
+    pub chat_ban_action: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    pub language_iso_code: String,
+    #[serde(default)]
+    pub security_code: String,
+    #[serde(default)]
+    pub vault_password: String,
+    #[serde(default)]
+    pub vault_money: String,
+    #[serde(default)]
+    pub is_vault_extended: Option<String>,
+}
+
+pub async fn admin_account_update_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(login): Path<String>,
+    Form(form): Form<UpdateAccountForm>,
+) -> Response {
+    let enc = urlencoding::encode(&login);
+    let back = format!("/admin/accounts/{enc}");
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg(&back, "err", "请求校验失败。");
+    }
+    let Some(ref pg) = state.pg else {
+        return redirect_with_msg("/admin/accounts", "err", "未配置 OPENMU_PG_URL。");
+    };
+    if !(0..=5).contains(&form.state) {
+        return redirect_with_msg(&back, "err", "无效的账号状态值。");
+    }
+    let vault_money = if form.vault_money.trim().is_empty() {
+        None
+    } else {
+        match form.vault_money.trim().parse::<i32>() {
+            Ok(v) if (0..=2_000_000_000).contains(&v) => Some(v),
+            _ => return redirect_with_msg(&back, "err", "仓库金币需在 0～2000000000 之间。"),
+        }
+    };
+    let lang = if form.language_iso_code.trim().is_empty() {
+        "en"
+    } else {
+        form.language_iso_code.trim()
+    };
+    let params = UpdateAccountParams {
+        email: &form.email,
+        language_iso_code: lang,
+        security_code: &form.security_code,
+        vault_password: &form.vault_password,
+        is_vault_extended: form.is_vault_extended.is_some(),
+        state: form.state,
+        vault_money,
+        chat_ban_action: &form.chat_ban_action,
+    };
+    let ip = client_ip(&state, &headers, addr);
+    match pg.update_account(&login, &params).await {
+        Ok(exact) => {
+            state.clear_account_snapshot(&exact);
+            state
+                .db
+                .log_audit(
+                    "修改账号属性",
+                    &exact,
+                    &format!(
+                        "状态={} 扩展仓={} 禁言={}",
+                        crate::i18n::account_state_code_label(form.state),
+                        params.is_vault_extended,
+                        form.chat_ban_action
+                    ),
+                    &ip,
+                )
+                .await;
+            redirect_with_msg(&back, "ok", "账号属性已保存。")
+        }
+        Err(e) => redirect_with_msg(&back, "err", &e),
+    }
+}
+
+pub async fn admin_account_disconnect_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(login): Path<String>,
+    Form(form): Form<CsrfForm>,
+) -> Response {
+    let enc = urlencoding::encode(&login);
+    let back = format!("/admin/accounts/{enc}");
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg(&back, "err", "请求校验失败。");
+    }
+    let ip = client_ip(&state, &headers, addr);
+    match state.openmu.disconnect_account(&login).await {
+        Ok(true) => {
+            state.db.log_audit("强制踢下线", &login, "已断开在线游戏连接", &ip).await;
+            redirect_with_msg(&back, "ok", &format!("已将账号 {login} 踢下线。"))
+        }
+        Ok(false) => redirect_with_msg(&back, "ok", &format!("账号 {login} 当前未在线。")),
+        Err(e) => redirect_with_msg(&back, "err", &e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct AccountResetPwdForm {
+    pub csrf: String,
+    pub new_password: String,
+}
+
+pub async fn admin_account_reset_pwd_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(login): Path<String>,
+    Form(form): Form<AccountResetPwdForm>,
+) -> Response {
+    let enc = urlencoding::encode(&login);
+    let back = format!("/admin/accounts/{enc}");
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg(&back, "err", "请求校验失败。");
+    }
+    if let Err(e) = validate_password(&form.new_password) {
+        return redirect_with_msg(&back, "err", e);
+    }
+    let ip = client_ip(&state, &headers, addr);
+    match state
+        .openmu
+        .admin_reset_password(&login, &form.new_password, "门户账号详情页重置")
+        .await
+    {
+        Ok(()) => {
+            state.db.log_audit("管理员重置密码", &login, "已重置离线账号密码", &ip).await;
+            redirect_with_msg(&back, "ok", &format!("已重置账号 {login} 的密码。"))
+        }
+        Err(e) => redirect_with_msg(&back, "err", &e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct ConfirmDeleteForm {
+    pub csrf: String,
+    #[serde(default)]
+    pub confirm_name: String,
+    #[serde(default)]
+    pub back: String,
+}
+
+pub async fn admin_account_delete_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(login): Path<String>,
+    Form(form): Form<ConfirmDeleteForm>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg("/admin/accounts", "err", "请求校验失败。");
+    }
+    let Some(ref pg) = state.pg else {
+        return redirect_with_msg("/admin/accounts", "err", "未配置 OPENMU_PG_URL。");
+    };
+    if form.confirm_name.trim() != login.trim() {
+        return redirect_with_msg(
+            &format!("/admin/accounts/{}", urlencoding::encode(&login)),
+            "err",
+            "确认名称与目标账号不一致，已取消删除。",
+        );
+    }
+    if state.openmu.has_operator_key() {
+        if let Ok(true) = state.openmu.is_account_online(&login).await {
+            return redirect_with_msg(
+                &format!("/admin/accounts/{}", urlencoding::encode(&login)),
+                "err",
+                "该账号当前正在游戏中在线！请先点击「强制踢下线」再删除。",
+            );
+        }
+    }
+    let ip = client_ip(&state, &headers, addr);
+    match pg.delete_account(&login).await {
+        Ok((exact, char_count)) => {
+            state.clear_account_snapshot(&exact);
+            state
+                .db
+                .log_audit("永久删除游戏账号", &exact, &format!("连带删除 {char_count} 个角色与仓库/背包"), &ip)
+                .await;
+            redirect_with_msg(
+                "/admin/accounts",
+                "ok",
+                &format!("已永久删除账号 {exact} 及其名下 {char_count} 个角色。"),
+            )
+        }
+        Err(e) => redirect_with_msg(&format!("/admin/accounts/{}", urlencoding::encode(&login)), "err", &e),
+    }
+}
+
+pub async fn admin_character_edit_get(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id_str): Path<String>,
+    Query(q): Query<FlashQuery>,
+) -> Response {
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    let (settings, db_stats_res) =
+        tokio::join!(state.db.get_effective_settings(&state.cfg), state.db.get_stats());
+    let db_stats = db_stats_res.unwrap_or_default();
+    let ctx = make_admin_ctx(
+        &state,
+        &settings,
+        "accounts",
+        "角色管理",
+        &admin_sess.csrf,
+        db_stats.uncertain_logs,
+    );
+    let Some(ref pg) = state.pg else {
+        return Html(views::admin_accounts_setup_page(&ctx, None)).into_response();
+    };
+    let Ok(char_id) = Uuid::parse_str(&id_str) else {
+        return redirect_with_msg("/admin/accounts", "err", "无效的角色 ID。");
+    };
+    let data = match pg.get_character_detail(char_id).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return redirect_with_msg("/admin/accounts", "err", "未找到该角色。"),
+        Err(e) => return redirect_with_msg("/admin/accounts", "err", &e),
+    };
+    let online_res = if state.openmu.has_operator_key() && !data.0.login_name.is_empty() {
+        Some(state.openmu.is_account_online(&data.0.login_name).await)
+    } else {
+        None
+    };
+    Html(views::admin_character_edit_page(
+        &ctx,
+        &data.0,
+        &data.1,
+        &data.2,
+        online_res.as_ref().map(|r| r.as_ref().copied().map_err(|s| s.as_str())),
+        q.ok.as_deref(),
+        q.err.as_deref(),
+    ))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+pub struct UpdateCharacterForm {
+    pub csrf: String,
+    pub character_status: i32,
+    pub hero_state: i32,
+    pub pk_count: i32,
+    pub level_up_points: i32,
+    pub master_level_up_points: i32,
+    pub inventory_extensions: i32,
+    #[serde(default)]
+    pub current_map_id: String,
+    pub position_x: i16,
+    pub position_y: i16,
+    #[serde(default)]
+    pub money: String,
+    pub level: i32,
+    pub master_level: i32,
+    pub resets: i32,
+    pub strength: i32,
+    pub agility: i32,
+    pub vitality: i32,
+    pub energy: i32,
+    pub leadership: i32,
+}
+
+pub async fn admin_character_update_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id_str): Path<String>,
+    Form(form): Form<UpdateCharacterForm>,
+) -> Response {
+    let back = format!("/admin/characters/{id_str}");
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg(&back, "err", "请求校验失败。");
+    }
+    let Some(ref pg) = state.pg else {
+        return redirect_with_msg("/admin/accounts", "err", "未配置 OPENMU_PG_URL。");
+    };
+    let Ok(char_id) = Uuid::parse_str(&id_str) else {
+        return redirect_with_msg("/admin/accounts", "err", "无效的角色 ID。");
+    };
+    if !matches!(form.character_status, 0 | 1 | 32) {
+        return redirect_with_msg(&back, "err", "无效的角色状态。");
+    }
+    if !(0..=6).contains(&form.hero_state) {
+        return redirect_with_msg(&back, "err", "无效的红名状态。");
+    }
+    if state.openmu.has_operator_key() {
+        if let Ok(Some((_, owner))) = pg.get_character_owner(char_id).await {
+            if !owner.is_empty() {
+                if let Ok(true) = state.openmu.is_account_online(&owner).await {
+                    return redirect_with_msg(&back, "err", "该角色所属账号当前在线！请先踢下线后再修改属性。");
+                }
+            }
+        }
+    }
+    let money = if form.money.trim().is_empty() {
+        None
+    } else {
+        match form.money.trim().parse::<i32>() {
+            Ok(v) if (0..=2_000_000_000).contains(&v) => Some(v),
+            _ => return redirect_with_msg(&back, "err", "背包金币需在 0～2000000000 之间。"),
+        }
+    };
+    let map_id = Uuid::parse_str(form.current_map_id.trim()).ok();
+    let params = UpdateCharacterParams {
+        character_status: form.character_status,
+        hero_state: form.hero_state,
+        pk_count: form.pk_count,
+        level_up_points: form.level_up_points,
+        master_level_up_points: form.master_level_up_points,
+        inventory_extensions: form.inventory_extensions,
+        current_map_id: map_id,
+        position_x: form.position_x,
+        position_y: form.position_y,
+        money,
+        stats: PgCharacterStats {
+            level: form.level,
+            master_level: form.master_level,
+            resets: form.resets,
+            strength: form.strength,
+            agility: form.agility,
+            vitality: form.vitality,
+            energy: form.energy,
+            leadership: form.leadership,
+        },
+    };
+    let ip = client_ip(&state, &headers, addr);
+    match pg.update_character(char_id, &params).await {
+        Ok((cname, owner)) => {
+            if !owner.is_empty() {
+                state.clear_account_snapshot(&owner);
+            }
+            state
+                .db
+                .log_audit(
+                    "编辑游戏角色",
+                    &cname,
+                    &format!("账号={owner} Lv={} M={} {}转 Zen={}", form.level, form.master_level, form.resets, form.money),
+                    &ip,
+                )
+                .await;
+            redirect_with_msg(&back, "ok", &format!("角色 {cname} 的属性与坐标已保存。"))
+        }
+        Err(e) => redirect_with_msg(&back, "err", &e),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct CharQuickForm {
+    pub csrf: String,
+    #[serde(default)]
+    pub back: String,
+}
+
+pub async fn admin_character_clear_pk_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id_str): Path<String>,
+    Form(form): Form<CharQuickForm>,
+) -> Response {
+    let back = safe_admin_back(&form.back, &format!("/admin/characters/{id_str}"));
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg(&back, "err", "请求校验失败。");
+    }
+    let Some(ref pg) = state.pg else {
+        return redirect_with_msg("/admin/accounts", "err", "未配置 OPENMU_PG_URL。");
+    };
+    let Ok(char_id) = Uuid::parse_str(&id_str) else {
+        return redirect_with_msg(&back, "err", "无效的角色 ID。");
+    };
+    let ip = client_ip(&state, &headers, addr);
+    match pg.clear_character_pk(char_id).await {
+        Ok((cname, owner)) => {
+            state.db.log_audit("一键洗红名", &cname, &format!("账号={owner}"), &ip).await;
+            redirect_with_msg(&back, "ok", &format!("已将角色 {cname} 洗白（PK 清零）。"))
+        }
+        Err(e) => redirect_with_msg(&back, "err", &e),
+    }
+}
+
+pub async fn admin_character_move_lorencia_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id_str): Path<String>,
+    Form(form): Form<CharQuickForm>,
+) -> Response {
+    let back = safe_admin_back(&form.back, &format!("/admin/characters/{id_str}"));
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg(&back, "err", "请求校验失败。");
+    }
+    let Some(ref pg) = state.pg else {
+        return redirect_with_msg("/admin/accounts", "err", "未配置 OPENMU_PG_URL。");
+    };
+    let Ok(char_id) = Uuid::parse_str(&id_str) else {
+        return redirect_with_msg(&back, "err", "无效的角色 ID。");
+    };
+    let ip = client_ip(&state, &headers, addr);
+    match pg.move_character_to_lorencia(char_id).await {
+        Ok((cname, owner)) => {
+            state.db.log_audit("角色回城传送", &cname, &format!("账号={owner} -> 勇者大陆 (125,125)"), &ip).await;
+            redirect_with_msg(&back, "ok", &format!("已将角色 {cname} 传送至勇者大陆 (125,125)。"))
+        }
+        Err(e) => redirect_with_msg(&back, "err", &e),
+    }
+}
+
+pub async fn admin_character_delete_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id_str): Path<String>,
+    Form(form): Form<ConfirmDeleteForm>,
+) -> Response {
+    let back_err = format!("/admin/characters/{id_str}");
+    let back_ok = safe_admin_back(&form.back, "/admin/accounts");
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg(&back_ok, "err", "请求校验失败。");
+    }
+    let Some(ref pg) = state.pg else {
+        return redirect_with_msg("/admin/accounts", "err", "未配置 OPENMU_PG_URL。");
+    };
+    let Ok(char_id) = Uuid::parse_str(&id_str) else {
+        return redirect_with_msg(&back_ok, "err", "无效的角色 ID。");
+    };
+    let Ok(Some((char_name, owner))) = pg.get_character_owner(char_id).await else {
+        return redirect_with_msg(&back_ok, "err", "未找到该角色。");
+    };
+    if form.confirm_name.trim() != char_name.trim() {
+        return redirect_with_msg(&back_err, "err", "确认名称与角色名不一致，已取消删除。");
+    }
+    if state.openmu.has_operator_key() && !owner.is_empty() {
+        if let Ok(true) = state.openmu.is_account_online(&owner).await {
+            return redirect_with_msg(&back_ok, "err", "所属账号当前在线！请先踢下线再删除角色。");
+        }
+    }
+    let ip = client_ip(&state, &headers, addr);
+    match pg.delete_character(char_id).await {
+        Ok((deleted_name, owner_login)) => {
+            if !owner_login.is_empty() {
+                state.clear_account_snapshot(&owner_login);
+            }
+            state
+                .db
+                .log_audit("永久删除游戏角色", &deleted_name, &format!("所属账号={owner_login}"), &ip)
+                .await;
+            redirect_with_msg(&back_ok, "ok", &format!("已永久删除角色「{deleted_name}」。"))
+        }
+        Err(e) => redirect_with_msg(&back_err, "err", &e),
+    }
+}
+
+pub async fn admin_guild_disband_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(id_str): Path<String>,
+    Form(form): Form<ConfirmDeleteForm>,
+) -> Response {
+    let back = safe_admin_back(&form.back, "/admin/accounts");
+    let Some(admin_sess) = get_admin_session(&state, &headers) else {
+        return Redirect::to("/admin/login").into_response();
+    };
+    if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
+        return redirect_with_msg(&back, "err", "请求校验失败。");
+    }
+    let Some(ref pg) = state.pg else {
+        return redirect_with_msg("/admin/accounts", "err", "未配置 OPENMU_PG_URL。");
+    };
+    let Ok(guild_id) = Uuid::parse_str(&id_str) else {
+        return redirect_with_msg(&back, "err", "无效的战盟 ID。");
+    };
+    let ip = client_ip(&state, &headers, addr);
+    match pg.disband_guild(guild_id, &form.confirm_name).await {
+        Ok(gname) => {
+            state.db.log_audit("解散战盟", &gname, "管理员强制解散", &ip).await;
+            redirect_with_msg(&back, "ok", &format!("已解散战盟「{gname}」，现在可删除原盟主角色。"))
+        }
+        Err(e) => redirect_with_msg(&back, "err", &e),
+    }
 }

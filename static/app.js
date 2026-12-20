@@ -95,18 +95,36 @@ function refreshCaptcha(imgId, inputId) {
 /* === Native <dialog> Confirmation Helper === */
 (function () {
   var pendingForm = null;
+  var expectedMatch = "";
   var dialog = null;
 
   function ensureDialog() {
     if (dialog) return dialog;
     dialog = document.getElementById("confirm-dialog");
     if (!dialog) return null;
+    var matchInput = document.getElementById("confirm-match-input");
+    var okBtn = document.getElementById("confirm-ok-btn");
+    if (matchInput && okBtn) {
+      matchInput.addEventListener("input", function () {
+        okBtn.disabled = expectedMatch !== "" && matchInput.value.trim() !== expectedMatch;
+      });
+    }
     dialog.addEventListener("close", function () {
       var result = dialog.returnValue;
       dialog.returnValue = "";
+      var wrap = document.getElementById("confirm-match-wrap");
+      if (wrap) wrap.style.display = "none";
+      if (matchInput) matchInput.value = "";
+      if (okBtn) okBtn.disabled = false;
+      var matched = expectedMatch;
+      expectedMatch = "";
       if (result === "confirm" && pendingForm) {
         var f = pendingForm;
         pendingForm = null;
+        if (matched !== "") {
+          var hid = f.querySelector('input[name="confirm_name"]');
+          if (hid) hid.value = matched;
+        }
         f.dataset.confirmed = "1";
         f.submit();
       } else {
@@ -140,14 +158,30 @@ function refreshCaptcha(imgId, inputId) {
     var titleEl = document.getElementById("confirm-title");
     var bodyEl = document.getElementById("confirm-body");
     var okBtn = document.getElementById("confirm-ok-btn");
+    var wrap = document.getElementById("confirm-match-wrap");
+    var label = document.getElementById("confirm-match-label");
+    var input = document.getElementById("confirm-match-input");
     if (titleEl) titleEl.textContent = form.dataset.confirmTitle || "请确认操作";
     if (bodyEl) bodyEl.textContent = form.dataset.confirm;
     if (okBtn) okBtn.textContent = form.dataset.confirmLabel || "确认执行";
+    expectedMatch = form.dataset.confirmMatch || "";
+    if (expectedMatch && wrap && input && okBtn) {
+      wrap.style.display = "block";
+      if (label) label.textContent = "请输入「" + expectedMatch + "」以确认此操作";
+      input.value = "";
+      okBtn.disabled = true;
+    } else if (wrap && okBtn) {
+      wrap.style.display = "none";
+      okBtn.disabled = false;
+    }
     dlg.showModal();
+    if (expectedMatch && input) {
+      setTimeout(function () { input.focus(); }, 30);
+    }
   });
 })();
 
-/* === Bulk Selection for /admin/codes === */
+/* === Bulk Selection for /admin/codes & /admin/accounts === */
 function toggleSelectAllCodes(master) {
   var boxes = document.querySelectorAll(".code-row-check");
   boxes.forEach(function (cb) { cb.checked = master.checked; });
@@ -163,7 +197,7 @@ function updateBulkCount() {
 function prepareBulkIds(form, actionInputId) {
   var checked = Array.prototype.slice.call(document.querySelectorAll(".code-row-check:checked"));
   if (checked.length === 0) {
-    showToast("请先勾选至少一个兑换码", true);
+    showToast("请先勾选至少一项", true);
     return false;
   }
   var idsInput = form.querySelector('input[name="ids"]');
