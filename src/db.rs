@@ -1109,6 +1109,7 @@ mod tests {
             openmu_cashshop_key: None,
             openmu_operator_key: None,
             openmu_pg_url: None,
+            openmu_mcp_url: None,
             openmu_timeout_secs: 5,
             admin_password: "password123".into(),
             session_secret: vec![0u8; 32],
