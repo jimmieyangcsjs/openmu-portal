@@ -3,6 +3,7 @@ mod config;
 mod db;
 mod grid;
 mod handlers;
+mod handlers_admin_ext;
 mod handlers_player;
 mod i18n;
 mod i18n_data;
@@ -15,6 +16,7 @@ mod security;
 mod snapshots;
 mod stats;
 mod views;
+mod views_admin_ext;
 mod views_player;
 
 use axum::http::header;
@@ -105,6 +107,30 @@ async fn main() {
         generated_cache: Mutex::new(HashMap::new()),
     });
 
+    // 启动后台任务：首次同步 OpenMU 动态道具/职业/转生目录 + 每 60 分钟采集一次角色周期收益快照
+    if state.pg.is_some() {
+        let bg_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            if let Some(ref pg) = bg_state.pg {
+                match bg_state.catalog.refresh_from_pg(pg).await {
+                    Ok(cat) => tracing::info!(
+                        "OpenMU 目录初始同步完成：{} 道具 / {} 职业 / {} 地图",
+                        cat.items.len(),
+                        cat.classes_by_id.len(),
+                        cat.maps.len()
+                    ),
+                    Err(e) => tracing::warn!("OpenMU 目录初始同步失败（可在后台手动重试）：{e}"),
+                }
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3600));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    ticker.tick().await;
+                    SnapshotCoordinator::collect_recent_once(&bg_state.db, pg).await;
+                }
+            }
+        });
+    }
+
     let app = Router::new()
         // 静态资源与健康检查
         .route("/healthz", get(handlers::healthz))
@@ -137,22 +163,38 @@ async fn main() {
         .route("/admin/logout", post(handlers::admin_logout_post))
         // 1. 数据总览
         .route("/admin", get(handlers::admin_overview_get))
-        // 2. 兑换码管理
+        // 2. 兑换码管理与多物品礼包生成
         .route("/admin/codes", get(handlers::admin_codes_get))
         .route("/admin/codes/generate", post(handlers::admin_generate_codes_post))
+        .route("/admin/codes/generate-bundle", post(handlers_admin_ext::admin_codes_generate_bundle_post))
         .route("/admin/codes/batch", post(handlers::admin_batch_codes_post))
         .route("/admin/codes/export", get(handlers::admin_export_csv_get))
         .route("/admin/codes/export-txt", get(handlers::admin_export_txt_get))
         .route("/admin/codes/{id}/disable", post(handlers::admin_disable_code_post))
         .route("/admin/codes/{id}/enable", post(handlers::admin_enable_code_post))
         .route("/admin/codes/{id}/delete", post(handlers::admin_delete_code_post))
+        // 2b. B1 礼包模板库 & 目录 AJAX API
+        .route("/admin/templates", get(handlers_admin_ext::admin_templates_get))
+        .route("/admin/templates/save", post(handlers_admin_ext::admin_templates_save_post))
+        .route("/admin/templates/{id}/delete", post(handlers_admin_ext::admin_templates_delete_post))
+        .route("/admin/api/catalog/items", get(handlers_admin_ext::admin_api_catalog_items))
+        .route("/admin/api/catalog/item/{id}", get(handlers_admin_ext::admin_api_catalog_item_detail))
+        .route("/admin/api/accounts/{login}/characters", get(handlers_admin_ext::admin_api_account_characters))
         // 3. 核销与发放日志
         .route("/admin/logs", get(handlers::admin_logs_get))
         .route("/admin/logs/export", get(handlers::admin_export_logs_csv_get))
         .route("/admin/logs/{id}/retry", post(handlers::admin_retry_log_post))
-        // 4. 资产发放与查询
+        // 4. 资产发放与查询（含 B2 GM 直发道具）
         .route("/admin/grants", get(handlers::admin_grants_get))
         .route("/admin/grant", post(handlers::admin_manual_grant_post))
+        .route("/admin/grant-bundle", post(handlers_admin_ext::admin_grant_bundle_post))
+        // 4b. 各地图在线玩家实时监控 & B3 目录汉化
+        .route("/admin/live-map", get(handlers_admin_ext::admin_live_map_get))
+        .route("/admin/api/live-map", get(handlers_admin_ext::admin_api_live_map_get))
+        .route("/admin/catalog", get(handlers_admin_ext::admin_catalog_get))
+        .route("/admin/catalog/refresh", post(handlers_admin_ext::admin_catalog_refresh_post))
+        .route("/admin/catalog/override", post(handlers_admin_ext::admin_catalog_override_post))
+        .route("/admin/catalog/override/{id}/delete", post(handlers_admin_ext::admin_catalog_override_delete_post))
         // 5. 账号与角色深度管理（需 OPENMU_PG_URL）
         .route("/admin/accounts", get(handlers::admin_accounts_get))
         .route("/admin/accounts/batch", post(handlers::admin_accounts_batch_post))

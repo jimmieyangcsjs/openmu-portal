@@ -1030,6 +1030,7 @@ impl Db {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn record_manual_grant(
         &self,
         login_name: &str,
@@ -1692,6 +1693,7 @@ impl Db {
             .map_err(|e| e.to_string())
     }
 
+    #[allow(dead_code)]
     pub async fn get_template(&self, id: i64) -> Result<Option<RewardTemplateRow>, String> {
         sqlx::query_as("SELECT * FROM reward_templates WHERE id = ?")
             .bind(id)
@@ -1714,22 +1716,6 @@ impl Db {
         .await
         .map_err(|e| format!("保存礼包模板失败（名称可能重复）：{e}"))?;
         Ok(res.last_insert_rowid())
-    }
-
-    pub async fn update_template(&self, id: i64, name: &str, description: &str, reward_payload: &str) -> Result<(), String> {
-        let now_str = Utc::now().to_rfc3339();
-        sqlx::query(
-            "UPDATE reward_templates SET name = ?, description = ?, reward_payload = ?, updated_at = ? WHERE id = ?",
-        )
-        .bind(name.trim())
-        .bind(description.trim())
-        .bind(reward_payload)
-        .bind(&now_str)
-        .bind(id)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| format!("更新礼包模板失败：{e}"))?;
-        Ok(())
     }
 
     pub async fn delete_template(&self, id: i64) -> Result<(), String> {

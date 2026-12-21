@@ -52,7 +52,7 @@ pub fn format_number(n: i64) -> String {
         out.push('-');
     }
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -247,6 +247,7 @@ pub fn mini_game_label(kind: &str) -> String {
     }
 }
 
+#[allow(dead_code)]
 pub fn event_name_zh(name: &str) -> String {
     event_name_zh_with(name, &HashMap::new())
 }

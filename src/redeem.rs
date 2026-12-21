@@ -1450,6 +1450,7 @@ mod tests {
         (cat, bless_id, bound_ring_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_code_row(
         code: &str,
         enabled: i64,

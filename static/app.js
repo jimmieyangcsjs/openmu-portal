@@ -785,3 +785,478 @@ function loadPresetToSim(s, a, v, e, c) {
     recalcSim();
   });
 })();
+
+
+/* === Admin Chinese Item/Bundle Builder Controller === */
+(function () {
+  var COIN_LABELS = {
+    WCoinC: "WCoin (C) 积分",
+    WCoinP: "WCoin (P) 绑定币",
+    GoblinPoints: "哥布林积分"
+  };
+
+  function summarizeEntry(e) {
+    if (e.kind === "coin") {
+      return (COIN_LABELS[e.coin_type] || e.coin_type) + " +" + Number(e.amount || 0).toLocaleString();
+    }
+    if (e.kind === "zen") {
+      return "游戏金币 (Zen) +" + Number(e.amount || 0).toLocaleString();
+    }
+    if (e.kind === "item") {
+      var parts = [(e._label_zh || e.name_en || ("物品 " + e.group + ":" + e.number))];
+      if (e.level > 0) parts.push("+" + e.level);
+      if ((e.quantity || 1) > 1) parts.push("×" + e.quantity);
+      var tags = [];
+      if (e.has_skill) tags.push("技能");
+      if (e.has_luck) tags.push("幸运");
+      if (e.option_level > 0) tags.push("追+" + (e.option_level * 4));
+      if (e.excellent_option_ids && e.excellent_option_ids.length) tags.push("卓越" + e.excellent_option_ids.length + "条");
+      if (e.ancient_set_item_id) tags.push("远古套装(+" + (e.ancient_bonus_level || 5) + ")");
+      if (e.harmony_option_id) tags.push("再生Lv." + (e.harmony_level || 1));
+      if (e.has_guardian_option) tags.push("380强化");
+      if (e.socket_count > 0) tags.push(e.socket_count + "镶嵌孔");
+      if (e.expires_hours > 0) tags.push("限时" + e.expires_hours + "h");
+      return parts.join(" ") + (tags.length ? " [" + tags.join(" / ") + "]" : "");
+    }
+    return JSON.stringify(e);
+  }
+
+  function initBuilder(root) {
+    var hiddenId = root.getAttribute("data-hidden-target");
+    var hiddenEl = document.getElementById(hiddenId);
+    if (!hiddenEl) return;
+    var entries = [];
+    try {
+      var parsed = JSON.parse(hiddenEl.value || "[]");
+      if (Array.isArray(parsed)) entries = parsed;
+    } catch (e) {}
+
+    var listEl = root.querySelector(".bb-entries-list");
+    var countEl = root.querySelector(".bb-count");
+    var searchBox = root.querySelector(".bb-search-results");
+    var cfgBox = root.querySelector(".bb-item-config");
+
+    function sync() {
+      var clean = entries.map(function (it) {
+        var copy = Object.assign({}, it);
+        delete copy._label_zh;
+        return copy;
+      });
+      hiddenEl.value = JSON.stringify(clean);
+      if (countEl) countEl.textContent = String(entries.length);
+      if (!listEl) return;
+      if (!entries.length) {
+        listEl.innerHTML = '<div class="hint">尚未添加任何奖励项。可自由组合商城币、游戏金币与多种装备/宝石。</div>';
+        return;
+      }
+      var html = '<ul class="bb-entry-ul">';
+      entries.forEach(function (it, idx) {
+        html += '<li><span>' + escHtml(summarizeEntry(it)) + '</span><button type="button" class="btn btn-sm btn-danger bb-rm-btn" data-idx="' + idx + '">移除</button></li>';
+      });
+      html += "</ul>";
+      listEl.innerHTML = html;
+      listEl.querySelectorAll(".bb-rm-btn").forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          var i = parseInt(btn.getAttribute("data-idx") || "-1", 10);
+          if (i >= 0 && i < entries.length) {
+            entries.splice(i, 1);
+            sync();
+          }
+        });
+      });
+    }
+
+    var addCoinBtn = root.querySelector(".bb-add-coin");
+    if (addCoinBtn) {
+      addCoinBtn.addEventListener("click", function () {
+        var ct = root.querySelector(".bb-coin-type").value;
+        var amt = parseInt(root.querySelector(".bb-coin-amount").value || "0", 10);
+        if (!amt || amt <= 0) { showToast("请输入有效的商城币数量", true); return; }
+        entries.push({ kind: "coin", coin_type: ct, amount: amt });
+        sync();
+      });
+    }
+
+    var addZenBtn = root.querySelector(".bb-add-zen");
+    if (addZenBtn) {
+      addZenBtn.addEventListener("click", function () {
+        var amt = parseInt(root.querySelector(".bb-zen-amount").value || "0", 10);
+        if (!amt || amt <= 0) { showToast("请输入有效的金币数量", true); return; }
+        entries.push({ kind: "zen", amount: amt });
+        sync();
+      });
+    }
+
+    var clearBtn = root.querySelector(".bb-clear-all");
+    if (clearBtn) {
+      clearBtn.addEventListener("click", function () {
+        entries = [];
+        sync();
+      });
+    }
+
+    var tplLoadBtn = root.querySelector(".bb-tpl-load");
+    if (tplLoadBtn) {
+      tplLoadBtn.addEventListener("click", function () {
+        var sel = root.querySelector(".bb-tpl-select");
+        if (!sel || !sel.value) return;
+        var opt = sel.options[sel.selectedIndex];
+        var raw = opt.getAttribute("data-payload") || "[]";
+        try {
+          var arr = JSON.parse(raw);
+          if (Array.isArray(arr)) {
+            entries = arr;
+            sync();
+            showToast("已载入模板：" + opt.textContent);
+          }
+        } catch (e) {
+          showToast("解析模板失败", true);
+        }
+      });
+    }
+
+    function openItemConfig(itemId) {
+      if (!cfgBox) return;
+      cfgBox.style.display = "block";
+      cfgBox.innerHTML = '<div class="hint">正在读取 OpenMU 服务端允许的词条配置...</div>';
+      fetch("/admin/api/catalog/item/" + encodeURIComponent(itemId))
+        .then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (d.error) {
+            cfgBox.innerHTML = '<div class="alert alert-err"><span>' + escHtml(d.error) + "</span></div>";
+            return;
+          }
+          var h = '<div class="bb-cfg-head"><div><strong>' + escHtml(d.zh_name) + '</strong> <span class="hint">(' + escHtml(d.raw_name) + " · 组" + d.group + ":" + d.number + " · 占" + d.width + "×" + d.height + "格" + (d.is_bound_to_character || !d.is_storable ? " · 仅限角色背包" : "") + ')</span></div><button type="button" class="btn btn-sm bb-cfg-close">收起</button></div>';
+          h += '<div class="form-row" style="margin-top:8px">';
+          h += '<div class="field"><label>强化等级 (0~' + d.max_item_level + ')</label><input type="number" class="cfg-lv" min="0" max="' + d.max_item_level + '" value="0"></div>';
+          h += '<div class="field"><label>数量 (1~20)</label><input type="number" class="cfg-qty" min="1" max="20" value="1"></div>';
+          if (d.can_option) {
+            h += '<div class="field"><label>追加属性 (0~7 对应 +0~+28)</label><select class="cfg-opt"><option value="0">无追加</option><option value="1">+4 (1)</option><option value="2">+8 (2)</option><option value="3">+12 (3)</option><option value="4">+16 (4)</option><option value="5">+20 (5)</option><option value="6">+24 (6)</option><option value="7">+28 (7)</option></select></div>';
+          }
+          if (d.max_sockets > 0) {
+            h += '<div class="field"><label>镶嵌空槽 (0~' + d.max_sockets + ')</label><input type="number" class="cfg-sock" min="0" max="' + d.max_sockets + '" value="0"></div>';
+          }
+          h += '<div class="field"><label>限时小时（0=永久）</label><input type="number" class="cfg-exp" min="0" max="8760" value="0"></div>';
+          h += "</div>";
+
+          h += '<div class="inline-form" style="margin:6px 0;flex-wrap:wrap">';
+          if (d.has_skill) h += '<label class="checkbox-line"><input type="checkbox" class="cfg-skill"> 附带技能</label>';
+          if (d.can_luck) h += '<label class="checkbox-line"><input type="checkbox" class="cfg-luck"> 附带幸运</label>';
+          if (d.can_guardian) h += '<label class="checkbox-line"><input type="checkbox" class="cfg-guard"> 380 守护强化</label>';
+          h += "</div>";
+
+          if (d.excellent_options && d.excellent_options.length) {
+            h += '<div class="field"><label>卓越 / 翅膀属性（OpenMU 服务端真实词条）</label><div class="bb-exc-grid">';
+            d.excellent_options.forEach(function (opt) {
+              h += '<label class="checkbox-line"><input type="checkbox" class="cfg-exc" value="' + escHtml(opt.id) + '"> ' + escHtml(opt.label_zh) + "</label>";
+            });
+            h += "</div></div>";
+          }
+
+          if (d.ancient_sets && d.ancient_sets.length) {
+            h += '<div class="form-row"><div class="field"><label>远古套装</label><select class="cfg-anc"><option value="">非套装</option>';
+            d.ancient_sets.forEach(function (st) {
+              h += '<option value="' + escHtml(st.item_of_set_id) + '">' + escHtml(st.set_name_zh) + " (" + escHtml(st.set_name_raw) + ")</option>";
+            });
+            h += '</select></div><div class="field"><label>套装附加属性</label><select class="cfg-anc-lv"><option value="5">+5 体力</option><option value="10">+10 体力</option></select></div></div>';
+          }
+
+          if (d.harmony_options && d.harmony_options.length) {
+            h += '<div class="form-row"><div class="field"><label>再生强化词条</label><select class="cfg-harm"><option value="">无再生</option>';
+            d.harmony_options.forEach(function (opt) {
+              h += '<option value="' + escHtml(opt.id) + '">' + escHtml(opt.label_zh) + "</option>";
+            });
+            h += '</select></div><div class="field"><label>再生等级 (1~13)</label><input type="number" class="cfg-harm-lv" min="1" max="13" value="1"></div></div>';
+          }
+
+          h += '<button type="button" class="btn btn-primary btn-sm bb-confirm-item">+ 确认加入礼包清单</button>';
+          cfgBox.innerHTML = h;
+
+          var closeBtn = cfgBox.querySelector(".bb-cfg-close");
+          if (closeBtn) closeBtn.addEventListener("click", function () { cfgBox.style.display = "none"; });
+
+          var addBtn = cfgBox.querySelector(".bb-confirm-item");
+          if (addBtn) {
+            addBtn.addEventListener("click", function () {
+              var excIds = [];
+              cfgBox.querySelectorAll(".cfg-exc:checked").forEach(function (cb) { excIds.push(cb.value); });
+              var ancSel = cfgBox.querySelector(".cfg-anc");
+              var harmSel = cfgBox.querySelector(".cfg-harm");
+              var expH = parseInt((cfgBox.querySelector(".cfg-exp") || {}).value || "0", 10) || 0;
+              var entry = {
+                kind: "item",
+                definition_id: d.id,
+                group: d.group,
+                number: d.number,
+                name_en: d.raw_name,
+                _label_zh: d.zh_name,
+                level: parseInt((cfgBox.querySelector(".cfg-lv") || {}).value || "0", 10) || 0,
+                has_skill: !!(cfgBox.querySelector(".cfg-skill") && cfgBox.querySelector(".cfg-skill").checked),
+                has_luck: !!(cfgBox.querySelector(".cfg-luck") && cfgBox.querySelector(".cfg-luck").checked),
+                option_level: parseInt((cfgBox.querySelector(".cfg-opt") || {}).value || "0", 10) || 0,
+                excellent_option_ids: excIds,
+                ancient_set_item_id: (ancSel && ancSel.value) ? ancSel.value : null,
+                ancient_bonus_level: parseInt((cfgBox.querySelector(".cfg-anc-lv") || {}).value || "5", 10) || 5,
+                socket_count: parseInt((cfgBox.querySelector(".cfg-sock") || {}).value || "0", 10) || 0,
+                harmony_option_id: (harmSel && harmSel.value) ? harmSel.value : null,
+                harmony_level: parseInt((cfgBox.querySelector(".cfg-harm-lv") || {}).value || "1", 10) || 1,
+                has_guardian_option: !!(cfgBox.querySelector(".cfg-guard") && cfgBox.querySelector(".cfg-guard").checked),
+                expires_hours: expH > 0 ? expH : null,
+                quantity: Math.max(1, Math.min(20, parseInt((cfgBox.querySelector(".cfg-qty") || {}).value || "1", 10) || 1))
+              };
+              entries.push(entry);
+              sync();
+              cfgBox.style.display = "none";
+              showToast("已加入礼包：" + d.zh_name);
+            });
+          }
+        })
+        .catch(function () {
+          cfgBox.innerHTML = '<div class="alert alert-err"><span>读取道具详情失败，请确认 OpenMU 目录已同步。</span></div>';
+        });
+    }
+
+    function doSearch() {
+      var g = root.querySelector(".bb-item-group").value;
+      var q = root.querySelector(".bb-item-q").value.trim();
+      var qs = [];
+      if (g !== "") qs.push("group=" + encodeURIComponent(g));
+      if (q !== "") qs.push("q=" + encodeURIComponent(q));
+      if (searchBox) searchBox.innerHTML = '<div class="hint">搜索中...</div>';
+      fetch("/admin/api/catalog/items" + (qs.length ? "?" + qs.join("&") : ""))
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          var items = data.items || [];
+          if (!items.length) {
+            searchBox.innerHTML = '<div class="hint">未匹配到道具（目录共 ' + (data.total_catalog || 0) + ' 条，如为 0 请先点击「同步 OpenMU 道具目录」）。</div>';
+            return;
+          }
+          var h = '<div class="bb-res-grid">';
+          items.forEach(function (it) {
+            h += '<button type="button" class="bb-res-item" data-id="' + escHtml(it.id) + '"><strong>' + escHtml(it.zh_name) + '</strong><span class="hint">[' + it.group + ":" + it.number + "] " + escHtml(it.raw_name) + "</span></button>";
+          });
+          h += "</div>";
+          searchBox.innerHTML = h;
+          searchBox.querySelectorAll(".bb-res-item").forEach(function (btn) {
+            btn.addEventListener("click", function () {
+              openItemConfig(btn.getAttribute("data-id"));
+            });
+          });
+        })
+        .catch(function () {
+          if (searchBox) searchBox.innerHTML = '<div class="hint">搜索失败，请检查网络连接。</div>';
+        });
+    }
+
+    var searchBtn = root.querySelector(".bb-item-search");
+    var qInput = root.querySelector(".bb-item-q");
+    var grpSel = root.querySelector(".bb-item-group");
+    if (searchBtn) searchBtn.addEventListener("click", doSearch);
+    if (grpSel) grpSel.addEventListener("change", doSearch);
+    if (qInput) {
+      qInput.addEventListener("keydown", function (e) {
+        if (e.key === "Enter") { e.preventDefault(); doSearch(); }
+      });
+    }
+    sync();
+  }
+
+  document.addEventListener("DOMContentLoaded", function () {
+    document.querySelectorAll(".bundle-builder").forEach(initBuilder);
+
+    // B2 GM Direct Grant Character Loader
+    var loadBtn = document.getElementById("gm-load-chars-btn");
+    var charSel = document.getElementById("gm_char_id");
+    var charNameHid = document.getElementById("gm_char_name");
+    if (charSel && charNameHid) {
+      charSel.addEventListener("change", function () {
+        var opt = charSel.options[charSel.selectedIndex];
+        charNameHid.value = opt ? (opt.getAttribute("data-name") || "") : "";
+      });
+    }
+    if (loadBtn && charSel) {
+      loadBtn.addEventListener("click", function () {
+        var login = (document.getElementById("gm_login") || {}).value || "";
+        login = login.trim();
+        if (!login) { showToast("请先输入目标游戏账号", true); return; }
+        loadBtn.disabled = true;
+        fetch("/admin/api/accounts/" + encodeURIComponent(login) + "/characters")
+          .then(function (r) { return r.json(); })
+          .then(function (data) {
+            var list = data.characters || [];
+            if (!list.length) {
+              charSel.innerHTML = '<option value="">该账号下无角色</option>';
+              showToast(data.error || "该账号下暂无角色", true);
+              return;
+            }
+            charSel.innerHTML = list.map(function (c) {
+              return '<option value="' + escHtml(c.id) + '" data-name="' + escHtml(c.name) + '">' + escHtml(c.name) + " (" + escHtml(c.class_zh) + " Lv." + c.level + ")</option>";
+            }).join("");
+            if (charNameHid) charNameHid.value = list[0].name;
+            showToast("已加载 " + list.length + " 个角色");
+          })
+          .catch(function () { showToast("加载角色列表失败", true); })
+          .finally(function () { loadBtn.disabled = false; });
+      });
+    }
+  });
+})();
+
+/* === Admin Live Map Online Players Monitor === */
+(function () {
+  document.addEventListener("DOMContentLoaded", function () {
+    var root = document.getElementById("live-map-root");
+    if (!root) return;
+
+    var csrf = root.getAttribute("data-csrf") || "";
+    var intervalSel = document.getElementById("live-map-refresh-interval");
+    var manualBtn = document.getElementById("live-map-manual-refresh");
+    var showAllBtn = document.getElementById("live-map-show-all");
+    var searchInput = document.getElementById("live-map-search");
+    var currentSnap = null;
+    var selectedMap = null;
+    var timerId = null;
+    var inFlight = false;
+
+    try {
+      var initEl = document.getElementById("live-map-init-data");
+      if (initEl) currentSnap = JSON.parse(initEl.textContent || "{}");
+    } catch (e) {}
+
+    function renderAll() {
+      if (!currentSnap) return;
+      var badge = document.getElementById("live-map-source-badge");
+      var totalEl = document.getElementById("live-map-total");
+      var countEl = document.getElementById("live-map-count");
+      var updEl = document.getElementById("live-map-updated");
+      var noteWrap = document.getElementById("live-map-note-wrap");
+      var cardsEl = document.getElementById("live-map-cards");
+      var radarDots = document.getElementById("live-map-radar-dots");
+      var radarLabel = document.getElementById("live-map-radar-label");
+      var tableWrap = document.getElementById("live-map-table-wrap");
+
+      if (badge) badge.textContent = currentSnap.source_label_zh || currentSnap.source || "-";
+      if (totalEl) totalEl.textContent = String(currentSnap.total_online || 0);
+      if (countEl) countEl.textContent = String((currentSnap.maps || []).length);
+      if (updEl) updEl.textContent = currentSnap.fetched_at_bj || "-";
+      if (noteWrap) {
+        noteWrap.innerHTML = currentSnap.note
+          ? '<div class="alert alert-info" style="margin-bottom:8px"><span>' + escHtml(currentSnap.note) + "</span></div>"
+          : "";
+      }
+
+      if (cardsEl) {
+        var maps = currentSnap.maps || [];
+        if (!maps.length) {
+          cardsEl.innerHTML = '<div class="empty" style="grid-column:span 2">当前暂无在线玩家或尚未获取到地图分布。</div>';
+        } else {
+          cardsEl.innerHTML = maps.map(function (g) {
+            var active = selectedMap === g.map_number ? " active" : "";
+            return '<button type="button" class="map-dist-card' + active + '" data-map-num="' + g.map_number + '"><div class="map-dist-head"><strong>' + escHtml(g.map_name_zh) + '</strong><span class="badge badge-green">' + g.player_count + ' 人</span></div><div class="hint">Map #' + g.map_number + " · " + escHtml(g.map_name_raw) + "</div></button>";
+          }).join("");
+          cardsEl.querySelectorAll(".map-dist-card").forEach(function (btn) {
+            btn.addEventListener("click", function () {
+              var mn = parseInt(btn.getAttribute("data-map-num"), 10);
+              selectedMap = (selectedMap === mn) ? null : mn;
+              renderAll();
+            });
+          });
+        }
+      }
+
+      var kw = (searchInput ? searchInput.value : "").trim().toLowerCase();
+      var players = (currentSnap.players || []).filter(function (p) {
+        if (selectedMap !== null && p.map_number !== selectedMap) return false;
+        if (!kw) return true;
+        return (p.character_name || "").toLowerCase().indexOf(kw) >= 0
+          || (p.login_name || "").toLowerCase().indexOf(kw) >= 0
+          || (p.map_name_zh || "").toLowerCase().indexOf(kw) >= 0
+          || (p.guild_name || "").toLowerCase().indexOf(kw) >= 0;
+      });
+
+      if (radarLabel) {
+        if (selectedMap === null) {
+          radarLabel.textContent = "全部地图 (" + players.length + " 人)";
+        } else {
+          var gm = (currentSnap.maps || []).find(function (m) { return m.map_number === selectedMap; });
+          radarLabel.textContent = (gm ? gm.map_name_zh : ("Map #" + selectedMap)) + " (" + players.length + " 人)";
+        }
+      }
+
+      if (radarDots) {
+        radarDots.innerHTML = players.map(function (p) {
+          var cx = Number(p.x || 0);
+          var cy = Math.max(0, 255 - Number(p.y || 0));
+          var fill = p.coord_live ? "#22c55e" : "#f59e0b";
+          var title = escHtml(p.character_name + " (" + p.class_zh + ") - " + p.map_name_zh + " (" + p.x + ", " + p.y + ") Lv." + p.level);
+          return '<circle cx="' + cx + '" cy="' + cy + '" r="3.4" fill="' + fill + '" stroke="#0f172a" stroke-width="0.8"><title>' + title + "</title></circle>";
+        }).join("");
+      }
+
+      if (tableWrap) {
+        if (!players.length) {
+          tableWrap.innerHTML = '<div class="empty">当前筛选条件下没有在线玩家。</div>';
+        } else {
+          var rows = players.map(function (p) {
+            var accHtml = p.login_name
+              ? '<a href="/admin/accounts/' + encodeURIComponent(p.login_name) + '">' + escHtml(p.login_name) + "</a>"
+              : "-";
+            var kick = p.login_name
+              ? '<form method="post" action="/admin/accounts/' + encodeURIComponent(p.login_name) + '/disconnect" style="margin:0"><input type="hidden" name="csrf" value="' + escHtml(csrf) + '"><input type="hidden" name="back" value="/admin/live-map"><button type="submit" class="btn btn-sm btn-danger">踢下线</button></form>'
+              : "";
+            return '<tr><th><a href="/characters/' + encodeURIComponent(p.character_name) + '" target="_blank" rel="noopener">' + escHtml(p.character_name) + "</a></th><td>" + accHtml + "</td><td>" + escHtml(p.class_zh) + '</td><td class="mono">Lv.' + p.level + " / M." + p.master_level + " / " + p.resets + "转</td><td><strong>" + escHtml(p.map_name_zh) + '</strong> <span class="mono">(' + p.x + ", " + p.y + ")</span></td><td>" + escHtml(p.guild_name || "-") + "</td><td>" + escHtml(p.hero_state_zh) + " · " + escHtml(p.server_label) + '</td><td><div class="actions-cell">' + kick + "</div></td></tr>";
+          }).join("");
+          tableWrap.innerHTML = '<div class="table-wrapper"><table><thead><tr><th>角色名</th><th>所属账号</th><th>职业</th><th>等级 / 大师 / 转生</th><th>所在地图与坐标</th><th>战盟</th><th>状态 / 线路</th><th>快捷操作</th></tr></thead><tbody>' + rows + "</tbody></table></div>";
+        }
+      }
+    }
+
+    function fetchLive(force) {
+      if (inFlight) return;
+      if (!force && document.hidden) return;
+      inFlight = true;
+      if (manualBtn) manualBtn.disabled = true;
+      fetch("/admin/api/live-map" + (force ? "?force=1" : ""), { cache: "no-store" })
+        .then(function (r) { return r.json(); })
+        .then(function (data) {
+          if (data.error) {
+            showToast(data.error, true);
+            return;
+          }
+          currentSnap = data;
+          renderAll();
+          if (data.throttled) {
+            showToast("刷新过于频繁，已返回最近缓存（" + (data.cooldown_remaining_secs || 3) + " 秒后可再次强制刷新）");
+          } else if (force) {
+            showToast("已刷新实时在线数据");
+          }
+        })
+        .catch(function () { showToast("拉取在线玩家数据失败", true); })
+        .finally(function () {
+          inFlight = false;
+          if (manualBtn) manualBtn.disabled = false;
+        });
+    }
+
+    function resetTimer() {
+      if (timerId) { clearInterval(timerId); timerId = null; }
+      var secs = intervalSel ? (parseInt(intervalSel.value || "0", 10) || 0) : 0;
+      if (secs > 0) {
+        timerId = setInterval(function () { fetchLive(false); }, secs * 1000);
+      }
+    }
+
+    if (intervalSel) intervalSel.addEventListener("change", resetTimer);
+    if (manualBtn) manualBtn.addEventListener("click", function () { fetchLive(true); });
+    if (showAllBtn) showAllBtn.addEventListener("click", function () { selectedMap = null; renderAll(); });
+    if (searchInput) searchInput.addEventListener("input", renderAll);
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden && intervalSel && parseInt(intervalSel.value || "0", 10) > 0) {
+        fetchLive(false);
+      }
+    });
+
+    renderAll();
+    resetTimer();
+  });
+})();

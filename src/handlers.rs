@@ -907,6 +907,7 @@ pub struct AdminCodesQuery {
     pub coin: Option<String>,
     pub note: Option<String>,
     pub gen: Option<String>,
+    pub tpl_id: Option<i64>,
     pub ok: Option<String>,
     pub err: Option<String>,
 }
@@ -925,19 +926,34 @@ pub async fn admin_codes_get(
         coin_type: q.coin.as_deref().unwrap_or(""),
         note: q.note.as_deref().unwrap_or(""),
     };
-    let (settings, stats_res, codes_res, notes_res) = tokio::join!(
+    let (settings, stats_res, codes_res, notes_res, batches_res, templates_res, ov_res) = tokio::join!(
         state.db.get_effective_settings(&state.cfg),
         state.db.get_stats(),
         state.db.list_codes_filtered(&filter, 300),
-        state.db.list_distinct_notes()
+        state.db.list_distinct_notes(),
+        state.db.list_batch_summaries(),
+        state.db.list_templates(),
+        state.db.load_i18n_override_map(),
     );
     let stats = stats_res.unwrap_or_default();
+    let templates = templates_res.unwrap_or_default();
+    let prefill_payload = q
+        .tpl_id
+        .and_then(|tid| templates.iter().find(|t| t.id == tid).map(|t| t.reward_payload.as_str()))
+        .unwrap_or("[]");
     let generated = q.gen.as_deref().and_then(|k| state.take_generated(k));
+    let catalog = state.catalog.snapshot();
+    let overrides = ov_res.unwrap_or_default();
     let ctx = make_admin_ctx(&state, &settings, "codes", "兑换码管理", &admin_sess.csrf, stats.uncertain_logs);
     Html(views::admin_codes_page(
         &ctx,
         &codes_res.unwrap_or_default(),
         &notes_res.unwrap_or_default(),
+        &batches_res.unwrap_or_default(),
+        &templates,
+        prefill_payload,
+        &catalog,
+        &overrides,
         &filter,
         generated.as_deref(),
         q.ok.as_deref(),
@@ -1302,37 +1318,31 @@ pub async fn admin_retry_log_post(
         return redirect_with_msg("/admin/logs", "err", "仅支持重试“待核对/处理中”状态的记录。");
     }
     let ip = client_ip(&state, &headers, addr);
-    let reason = format!("兑换码重试 {}", log.code_text);
-    match state
-        .openmu
-        .grant_coins(
-            &log.login_name,
-            &log.coin_type,
-            log.amount as i32,
-            &reason,
-            &log.reference,
-        )
-        .await
+    let catalog = state.catalog.snapshot();
+    match crate::redeem::retry_redeem_log_idempotent(
+        crate::redeem::RedeemDeps {
+            db: &state.db,
+            pg: state.pg.as_ref(),
+            openmu: &state.openmu,
+            catalog: &catalog,
+        },
+        &log,
+    )
+    .await
     {
-        GrantOutcome::Granted(gid) | GrantOutcome::AlreadyGranted(gid) => {
-            let _ = state.db.mark_redeem_succeeded(log.id, gid.as_deref()).await;
+        Ok(msg) => {
             state
                 .db
-                .log_audit("幂等重试发币成功", &log.login_name, &format!("流水 {}", log.reference), &ip)
+                .log_audit("幂等重试发放成功", &log.login_name, &format!("流水 {} ({msg})", log.reference), &ip)
                 .await;
-            redirect_with_msg("/admin/logs", "ok", "幂等重试成功，已确认到账！")
+            redirect_with_msg("/admin/logs", "ok", &msg)
         }
-        GrantOutcome::Rejected(err) => {
-            let _ = state.db.rollback_redeem_failed(log.id, log.code_id, &err).await;
+        Err(err) => {
             state
                 .db
-                .log_audit("幂等重试被拒并回滚", &log.login_name, &err, &ip)
+                .log_audit("幂等重试未完成", &log.login_name, &err, &ip)
                 .await;
-            redirect_with_msg("/admin/logs", "err", &format!("重试被 OpenMU 拒绝，已回滚名额：{err}"))
-        }
-        GrantOutcome::Uncertain(err) => {
-            let _ = state.db.mark_redeem_uncertain(log.id, &err).await;
-            redirect_with_msg("/admin/logs", "err", &format!("重试仍超时：{err}"))
+            redirect_with_msg("/admin/logs", "err", &err)
         }
     }
 }
@@ -1342,6 +1352,7 @@ pub async fn admin_retry_log_post(
 pub struct AdminGrantsQuery {
     pub prefill: Option<String>,
     pub login: Option<String>,
+    pub tpl_id: Option<i64>,
     pub ok: Option<String>,
     pub err: Option<String>,
 }
@@ -1354,8 +1365,17 @@ pub async fn admin_grants_get(
     let Some(admin_sess) = get_admin_session(&state, &headers) else {
         return Redirect::to("/admin/login").into_response();
     };
-    let (settings, stats_res) = tokio::join!(state.db.get_effective_settings(&state.cfg), state.db.get_stats());
+    let (settings, stats_res, templates_res) = tokio::join!(
+        state.db.get_effective_settings(&state.cfg),
+        state.db.get_stats(),
+        state.db.list_templates(),
+    );
     let stats = stats_res.unwrap_or_default();
+    let templates = templates_res.unwrap_or_default();
+    let prefill_payload = q
+        .tpl_id
+        .and_then(|tid| templates.iter().find(|t| t.id == tid).map(|t| t.reward_payload.as_str()))
+        .unwrap_or("[]");
     let prefill_login = q.prefill.as_deref().unwrap_or("").trim();
     let lookup_login = q.login.as_deref().or(q.prefill.as_deref()).unwrap_or("").trim();
     let lookup_res = if !lookup_login.is_empty() && state.openmu.has_cashshop_balance_key() {
@@ -1376,6 +1396,8 @@ pub async fn admin_grants_get(
         prefill_login,
         lookup_login,
         lookup_res.as_ref().map(|r| r.as_ref().map(|o| o.as_ref()).map_err(|s| s.as_str())),
+        &templates,
+        prefill_payload,
         q.ok.as_deref(),
         q.err.as_deref(),
     ))
@@ -1816,6 +1838,28 @@ pub struct SiteSettingsForm {
     pub allow_registration: Option<String>,
     #[serde(default)]
     pub allow_redeem: Option<String>,
+    #[serde(default)]
+    pub show_home_highlights: Option<String>,
+    #[serde(default)]
+    pub allow_stat_reset: Option<String>,
+    #[serde(default)]
+    pub daily_stat_reset_limit: i32,
+    #[serde(default)]
+    pub stat_reset_fee_type: String,
+    #[serde(default)]
+    pub stat_reset_fee_amount: i32,
+    #[serde(default)]
+    pub allow_batch_add_stats: Option<String>,
+    #[serde(default)]
+    pub allow_self_unstuck: Option<String>,
+    #[serde(default)]
+    pub allow_self_clear_pk: Option<String>,
+    #[serde(default)]
+    pub clear_pk_fee_type: String,
+    #[serde(default)]
+    pub clear_pk_fee_amount: i32,
+    #[serde(default)]
+    pub live_map_refresh_secs: i32,
 }
 
 pub async fn admin_settings_post(
@@ -1845,6 +1889,23 @@ pub async fn admin_settings_post(
     let port_str = form.game_port.to_string();
     let allow_reg = if form.allow_registration.is_some() { "true" } else { "false" };
     let allow_rdm = if form.allow_redeem.is_some() { "true" } else { "false" };
+    let show_hl = if form.show_home_highlights.is_some() { "true" } else { "false" };
+    let allow_rst = if form.allow_stat_reset.is_some() { "true" } else { "false" };
+    let allow_add = if form.allow_batch_add_stats.is_some() { "true" } else { "false" };
+    let allow_unstuck = if form.allow_self_unstuck.is_some() { "true" } else { "false" };
+    let allow_pk = if form.allow_self_clear_pk.is_some() { "true" } else { "false" };
+    let rst_lim = form.daily_stat_reset_limit.clamp(0, 999).to_string();
+    let rst_ft = match form.stat_reset_fee_type.as_str() {
+        "Zen" | "WCoinC" | "WCoinP" | "GoblinPoints" => form.stat_reset_fee_type.as_str(),
+        _ => "free",
+    };
+    let rst_fa = form.stat_reset_fee_amount.clamp(0, 2_000_000_000).to_string();
+    let pk_ft = match form.clear_pk_fee_type.as_str() {
+        "Zen" | "WCoinC" | "GoblinPoints" => form.clear_pk_fee_type.as_str(),
+        _ => "free",
+    };
+    let pk_fa = form.clear_pk_fee_amount.clamp(0, 2_000_000_000).to_string();
+    let map_sec = form.live_map_refresh_secs.clamp(0, 600).to_string();
 
     let pairs = [
         ("site_title", site_title),
@@ -1856,6 +1917,17 @@ pub async fn admin_settings_post(
         ("register_closed_message", form.register_closed_message.trim()),
         ("allow_registration", allow_reg),
         ("allow_redeem", allow_rdm),
+        ("show_home_highlights", show_hl),
+        ("allow_stat_reset", allow_rst),
+        ("daily_stat_reset_limit", rst_lim.as_str()),
+        ("stat_reset_fee_type", rst_ft),
+        ("stat_reset_fee_amount", rst_fa.as_str()),
+        ("allow_batch_add_stats", allow_add),
+        ("allow_self_unstuck", allow_unstuck),
+        ("allow_self_clear_pk", allow_pk),
+        ("clear_pk_fee_type", pk_ft),
+        ("clear_pk_fee_amount", pk_fa.as_str()),
+        ("live_map_refresh_secs", map_sec.as_str()),
     ];
     let ip = client_ip(&state, &headers, addr);
     match state.db.save_settings(&pairs).await {
@@ -1863,9 +1935,9 @@ pub async fn admin_settings_post(
             state
                 .db
                 .log_audit(
-                    "更新站点设置",
+                    "更新站点与自助规则设置",
                     site_title,
-                    &format!("注册={allow_reg}, 兑换={allow_rdm}, 连接={game_domain}:{port_str}"),
+                    &format!("注册={allow_reg}, 兑换={allow_rdm}, 洗点上限={rst_lim}/天({rst_ft}:{rst_fa}), 地图刷新={map_sec}s"),
                     &ip,
                 )
                 .await;

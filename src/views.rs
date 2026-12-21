@@ -3,9 +3,10 @@ use base64::Engine;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
+use crate::catalog::OpenMuCatalog;
 use crate::db::{
-    AdminStats, AnnouncementRow, AuditLogRow, CodeFilter, DailyPoint, EffectiveSettings,
-    RedeemCodeRow, RedeemLogRow,
+    AdminStats, AnnouncementRow, AuditLogRow, BatchSummaryRow, CodeFilter, DailyPoint,
+    EffectiveSettings, RedeemCodeRow, RedeemLogRow, RewardTemplateRow,
 };
 use crate::i18n::*;
 use crate::icons;
@@ -14,6 +15,8 @@ use crate::pg::{
     PgAccountAssets, PgAccountDetail, PgAccountRow, PgCharacterDetail, PgCharacterRow,
     PgCharacterStats, PgMapOption, PgPlayerCharSummary, PgStats,
 };
+use crate::redeem::{parse_code_rewards, summarize_rewards_zh};
+use crate::views_admin_ext;
 
 pub fn esc(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -183,11 +186,14 @@ pub fn admin_layout(ctx: &AdminCtx<'_>, body: &str) -> String {
         <a href="/admin"{}>{}<span>数据总览</span></a>
         <div class="admin-nav-section">资产与兑换</div>
         <a href="/admin/codes"{}>{}<span>兑换码管理</span></a>
+        <a href="/admin/templates"{}>{}<span>礼包模板库</span></a>
         <a href="/admin/grants"{}>{}<span>资产发放与查询</span></a>
         <a href="/admin/logs"{}>{}<span>核销与发放日志</span>{badge_pending}</a>
         <div class="admin-nav-section">玩家与运营</div>
+        <a href="/admin/live-map"{}>{}<span>各地图在线监控</span></a>
         <a href="/admin/accounts"{}>{}<span>账号与角色管理</span></a>
         <a href="/admin/players"{}>{}<span>玩家与实时运维</span></a>
+        <a href="/admin/catalog"{}>{}<span>道具目录与汉化</span></a>
         <a href="/admin/announcements"{}>{}<span>公告与站点设置</span></a>
         <a href="/admin/audit"{}>{}<span>操作审计日志</span></a>
       </nav>
@@ -230,14 +236,20 @@ pub fn admin_layout(ctx: &AdminCtx<'_>, body: &str) -> String {
         icons::dashboard(16),
         aria_current(ctx.active, "codes"),
         icons::ticket(16),
+        aria_current(ctx.active, "templates"),
+        icons::package(16),
         aria_current(ctx.active, "grants"),
         icons::coins(16),
         aria_current(ctx.active, "logs"),
         icons::scroll(16),
+        aria_current(ctx.active, "live_map"),
+        icons::map_pin(16),
         aria_current(ctx.active, "accounts"),
         icons::shield(16),
         aria_current(ctx.active, "players"),
         icons::users(16),
+        aria_current(ctx.active, "catalog"),
+        icons::book(16),
         aria_current(ctx.active, "announcements"),
         icons::megaphone(16),
         aria_current(ctx.active, "audit"),
@@ -1338,6 +1350,7 @@ pub fn admin_login_page(ctx: &LayoutCtx<'_>, err: Option<&str>) -> String {
 }
 
 // === Admin 1: Overview Dashboard ===
+#[allow(clippy::too_many_arguments)]
 pub fn admin_overview_page(
     ctx: &AdminCtx<'_>,
     stats: &AdminStats,
@@ -1517,6 +1530,11 @@ pub fn admin_codes_page(
     ctx: &AdminCtx<'_>,
     codes: &[RedeemCodeRow],
     notes: &[String],
+    batches: &[BatchSummaryRow],
+    templates: &[RewardTemplateRow],
+    prefill_payload: &str,
+    catalog: &OpenMuCatalog,
+    overrides: &HashMap<(String, String), String>,
     filter: &CodeFilter<'_>,
     generated: Option<&[String]>,
     ok: Option<&str>,
@@ -1548,11 +1566,52 @@ pub fn admin_codes_page(
         }
     }
 
+    // 多物品 / 装备 / 宝石 / 货币组合礼包制码器
+    let builder_html = views_admin_ext::render_bundle_builder_widget(
+        "codes-bundle-builder",
+        "codes_reward_payload",
+        prefill_payload,
+        templates,
+    );
     let _ = write!(
         body,
         r#"<section class="card">
-  <div class="card-head"><h2>{}<span>批量生成兑换码</span></h2></div>
-  <form method="post" action="/admin/codes/generate">
+  <div class="card-head">
+    <h2>{}<span>生成多物品 / 装备 / 组合礼包兑换码（简体中文）</span></h2>
+    <div class="inline-form">
+      <a class="btn btn-sm" href="/admin/templates">{}<span>管理模板库</span></a>
+      <a class="btn btn-sm" href="/admin/catalog">{}<span>同步 OpenMU 道具目录</span></a>
+    </div>
+  </div>
+  <form method="post" action="/admin/codes/generate-bundle">
+    <input type="hidden" name="csrf" value="{}">
+    {builder_html}
+    <div class="form-row" style="margin-top:12px">
+      <div class="field"><label for="b_qty">生成个数</label><input type="number" id="b_qty" name="quantity" min="1" max="500" value="10" required></div>
+      <div class="field"><label for="b_max">每码可用次数</label><input type="number" id="b_max" name="max_uses" min="1" max="100000" value="1" required></div>
+      <div class="field"><label for="b_prefix">前缀（可选）</label><input type="text" id="b_prefix" name="prefix" maxlength="10" value="MU" placeholder="VIP / GIFT"></div>
+      <div class="field"><label for="b_exp">有效天数（0=永久）</label><input type="number" id="b_exp" name="expires_days" min="0" max="3650" value="30"></div>
+    </div>
+    <div class="form-row" style="align-items:end">
+      <div class="field" style="margin-bottom:0"><label for="b_note">批次备注</label><input type="text" id="b_note" name="note" maxlength="100" placeholder="例如：开服新手礼包 / 节日道具补偿"></div>
+      <div class="field" style="margin-bottom:0"><label for="b_save_tpl">同时存为模板（可选）</label><input type="text" id="b_save_tpl" name="save_template_name" maxlength="60" placeholder="留空不保存"></div>
+      <div class="field" style="margin-bottom:8px"><label class="checkbox-line"><input type="checkbox" name="per_account_once" value="1" checked> 每账号限兑 1 次</label></div>
+      <div class="field" style="margin-bottom:0"><button type="submit" class="btn btn-primary btn-block">{}<span>生成礼包兑换码</span></button></div>
+    </div>
+  </form>
+</section>"#,
+        icons::package(16),
+        icons::layers(14),
+        icons::refresh(14),
+        esc(ctx.csrf),
+        icons::plus(15)
+    );
+
+    let _ = write!(
+        body,
+        r#"<details class="card" style="padding:14px 18px">
+  <summary style="cursor:pointer;font-weight:700">{} 快速生成纯商城币兑换码（经典模式）</summary>
+  <form method="post" action="/admin/codes/generate" style="margin-top:12px">
     <input type="hidden" name="csrf" value="{}">
     <div class="form-row">
       <div class="field">
@@ -1597,11 +1656,16 @@ pub fn admin_codes_page(
       </div>
     </div>
   </form>
-</section>"#,
-        icons::plus(16),
+</details>"#,
+        icons::coins(15),
         esc(ctx.csrf),
         icons::plus(15)
     );
+
+    // B5 批次汇总看板
+    body.push_str(&views_admin_ext::render_batch_summary_section(
+        batches, catalog, overrides,
+    ));
 
     let qs = format!(
         "q={}&status={}&coin={}&note={}",
@@ -1636,10 +1700,13 @@ pub fn admin_codes_page(
       <option value="expired"{}>已过期</option>
     </select>
     <select name="coin">
-      <option value=""{}>全部币种</option>
+      <option value=""{}>全部类型</option>
       <option value="WCoinC"{}>WCoinC</option>
       <option value="WCoinP"{}>WCoinP</option>
       <option value="GoblinPoints"{}>GoblinPoints</option>
+      <option value="Bundle"{}>组合礼包</option>
+      <option value="Item"{}>道具装备</option>
+      <option value="Zen"{}>金币 Zen</option>
     </select>
     <select name="note">{note_opts}</select>
     <button type="submit" class="btn btn-sm btn-primary">{}<span>筛选</span></button>
@@ -1675,6 +1742,9 @@ pub fn admin_codes_page(
         if filter.coin_type == "WCoinC" { " selected" } else { "" },
         if filter.coin_type == "WCoinP" { " selected" } else { "" },
         if filter.coin_type == "GoblinPoints" { " selected" } else { "" },
+        if filter.coin_type == "Bundle" { " selected" } else { "" },
+        if filter.coin_type == "Item" { " selected" } else { "" },
+        if filter.coin_type == "Zen" { " selected" } else { "" },
         icons::search(14),
         esc(ctx.csrf),
         esc(ctx.csrf),
@@ -1686,7 +1756,7 @@ pub fn admin_codes_page(
         body.push_str(r#"<div class="empty">没有符合筛选条件的兑换码。</div>"#);
     } else {
         let now = chrono::Utc::now();
-        body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="codes-cap" class="table-wrapper"><table><caption id="codes-cap">兑换码明细列表</caption><thead><tr><th><input type="checkbox" aria-label="全选本页兑换码" onchange="toggleSelectAllCodes(this)"> 兑换码</th><th>币种</th><th>金额</th><th>已用/上限</th><th>状态</th><th>过期时间</th><th>备注</th><th>操作</th></tr></thead><tbody>"#);
+        body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="codes-cap" class="table-wrapper"><table><caption id="codes-cap">兑换码明细列表</caption><thead><tr><th><input type="checkbox" aria-label="全选本页兑换码" onchange="toggleSelectAllCodes(this)"> 兑换码</th><th>奖励内容（简体中文）</th><th>已用/上限</th><th>状态</th><th>过期时间</th><th>备注</th><th>操作</th></tr></thead><tbody>"#);
         for c in codes {
             let expired = c
                 .expires_at
@@ -1702,6 +1772,9 @@ pub fn admin_codes_page(
             } else {
                 r#"<span class="badge badge-green">可用</span>"#
             };
+            let reward_desc = parse_code_rewards(c)
+                .map(|e| summarize_rewards_zh(&e, catalog, overrides))
+                .unwrap_or_else(|_| format!("{} {}", format_number(c.amount), coin_type_short(&c.coin_type)));
             let exp_text = c.expires_at.as_deref().map(format_utc_to_beijing).unwrap_or_else(|| "永不过期".to_string());
             let toggle = if c.enabled == 1 {
                 format!(
@@ -1726,8 +1799,7 @@ pub fn admin_codes_page(
                 body,
                 r#"<tr>
   <th class="mono"><label class="checkbox-line" style="font-weight:700"><input type="checkbox" class="code-row-check" value="{}" onchange="updateBulkCount()"><span>{}</span></label></th>
-  <td data-label="币种">{}</td>
-  <td data-label="金额" class="mono">{}</td>
+  <td data-label="奖励内容">{}</td>
   <td data-label="使用" class="mono">{} / {}</td>
   <td data-label="状态">{badge}</td>
   <td data-label="过期" class="mono">{}</td>
@@ -1736,8 +1808,7 @@ pub fn admin_codes_page(
 </tr>"#,
                 c.id,
                 esc(&c.code),
-                esc(coin_type_short(&c.coin_type)),
-                format_number(c.amount),
+                esc(&reward_desc),
                 c.used_count,
                 c.max_uses,
                 esc(&exp_text),
@@ -1795,9 +1866,19 @@ pub fn admin_logs_page(
     if logs.is_empty() {
         body.push_str(r#"<div class="empty">暂无符合条件的日志记录。</div>"#);
     } else {
-        body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="logs-cap" class="table-wrapper"><table><caption id="logs-cap">兑换码核销与管理员资产发放全量流水</caption><thead><tr><th>账号</th><th>兑换码</th><th>币种 / 数量</th><th>状态</th><th>时间（北京时间）</th><th>流水号 / 说明</th><th>操作</th></tr></thead><tbody>"#);
+        body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="logs-cap" class="table-wrapper"><table><caption id="logs-cap">兑换码核销与管理员资产发放全量流水</caption><thead><tr><th>账号</th><th>兑换码</th><th>奖励明细</th><th>发放目标</th><th>状态</th><th>时间（北京时间）</th><th>流水号 / 说明</th><th>操作</th></tr></thead><tbody>"#);
         for l in logs {
             let sign = if l.amount >= 0 { "+" } else { "" };
+            let reward_txt = if !l.reward_summary.trim().is_empty() {
+                l.reward_summary.clone()
+            } else {
+                format!("{} {sign}{}", coin_type_short(&l.coin_type), format_number(l.amount))
+            };
+            let target_txt = if !l.delivery_target.trim().is_empty() {
+                l.delivery_target.as_str()
+            } else {
+                "商城账号"
+            };
             let retry = if l.status == "uncertain" || l.status == "pending" {
                 format!(
                     r#"<form method="post" action="/admin/logs/{}/retry" style="margin:0"><input type="hidden" name="csrf" value="{}"><button class="btn btn-sm btn-primary" type="submit">{}<span>幂等重试</span></button></form>"#,
@@ -1812,7 +1893,8 @@ pub fn admin_logs_page(
                 r#"<tr>
   <th>{}</th>
   <td data-label="兑换码" class="mono">{}</td>
-  <td data-label="数量" class="mono">{} {sign}{}</td>
+  <td data-label="奖励明细">{}</td>
+  <td data-label="发放目标">{}</td>
   <td data-label="状态">{}</td>
   <td data-label="时间" class="mono">{}</td>
   <td data-label="流水" class="mono" style="max-width:260px;word-break:break-all">{}{}</td>
@@ -1820,8 +1902,8 @@ pub fn admin_logs_page(
 </tr>"#,
                 esc(&l.login_name),
                 esc(&l.code_text),
-                esc(coin_type_short(&l.coin_type)),
-                format_number(l.amount),
+                esc(&reward_txt),
+                esc(target_txt),
                 status_badge_html(&l.status),
                 esc(&format_utc_to_beijing(&l.created_at)),
                 esc(&l.reference),
@@ -1835,15 +1917,68 @@ pub fn admin_logs_page(
 }
 
 // === Admin 4: Manual Grants & Balance Lookup ===
+#[allow(clippy::too_many_arguments)]
 pub fn admin_grants_page(
     ctx: &AdminCtx<'_>,
     prefill_login: &str,
     lookup_login: &str,
     lookup_result: Option<Result<Option<&CashShopSummary>, &str>>,
+    templates: &[RewardTemplateRow],
+    prefill_payload: &str,
     ok: Option<&str>,
     err: Option<&str>,
 ) -> String {
     let mut body = render_alert(ok, err);
+
+    // B2: GM 直发游戏内道具 / 礼包 / 金币
+    let gm_builder = views_admin_ext::render_bundle_builder_widget(
+        "gm-bundle-builder",
+        "gm_reward_payload",
+        prefill_payload,
+        templates,
+    );
+    let _ = write!(
+        body,
+        r#"<section class="card gold">
+  <div class="card-head">
+    <h2>{}<span>GM 直发游戏内道具 / 礼包 / 金币 (B2)</span></h2>
+    <span class="badge {}">{}</span>
+  </div>
+  <p class="muted">直接向指定离线玩家账号的「公共仓库」或「指定角色背包」发放装备、宝石、Zen 或组合礼包（自动 2D 网格碰撞检测与审计记录）。</p>
+  <form method="post" action="/admin/grant-bundle" id="gm-grant-bundle-form">
+    <input type="hidden" name="csrf" value="{}">
+    <input type="hidden" name="character_name" id="gm_char_name" value="">
+    <div class="form-row" style="align-items:end">
+      <div class="field"><label for="gm_login">目标游戏账号</label><input type="text" id="gm_login" name="login_name" value="{}" maxlength="10" required placeholder="精确登录账号"></div>
+      <div class="field">
+        <label for="gm_target_kind">发放目标</label>
+        <select id="gm_target_kind" name="target_kind">
+          <option value="vault">公共仓库（全角色共享）</option>
+          <option value="character">指定角色背包</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="gm_char_id">目标角色（选背包时需加载）</label>
+        <div class="inline-form">
+          <select id="gm_char_id" name="character_id" style="flex:1"><option value="">先点击右侧加载角色</option></select>
+          <button type="button" id="gm-load-chars-btn" class="btn btn-sm">加载角色</button>
+        </div>
+      </div>
+      <div class="field"><label for="gm_reason">发放备注</label><input type="text" id="gm_reason" name="reason" maxlength="120" value="GM 活动/补偿直发"></div>
+    </div>
+    {gm_builder}
+    <div style="margin-top:12px">
+      <button type="submit" class="btn btn-primary">{}<span>立即直发该礼包</span></button>
+    </div>
+  </form>
+</section>"#,
+        icons::package(16),
+        if ctx.has_pg { "badge-green" } else { "badge-amber" },
+        if ctx.has_pg { "已就绪（PG 直连）" } else { "仅可发商城币（未连 PG）" },
+        esc(ctx.csrf),
+        esc(prefill_login),
+        icons::send(14)
+    );
     let _ = write!(
         body,
         r#"<div class="grid grid-2">
@@ -2160,8 +2295,56 @@ pub fn admin_announcements_page(
       <div class="inline-form" style="margin-bottom:14px">
         <label class="checkbox-line"><input type="checkbox" name="allow_registration" value="1"{}> 开放玩家自助注册</label>
         <label class="checkbox-line"><input type="checkbox" name="allow_redeem" value="1"{}> 开放兑换码领取</label>
+        <label class="checkbox-line"><input type="checkbox" name="show_home_highlights" value="1"{}> 首页展示动态亮点与三强榜</label>
       </div>
-      <button type="submit" class="btn btn-primary btn-block">保存站点设置</button>
+      <hr style="border:none;border-top:1px solid var(--border);margin:14px 0">
+      <h3 style="margin:0 0 10px;font-size:0.96rem">玩家自助服务与监控规则 (B4)</h3>
+      <div class="inline-form" style="margin-bottom:10px;flex-wrap:wrap">
+        <label class="checkbox-line"><input type="checkbox" name="allow_stat_reset" value="1"{}> 开放自助洗点与预设切换</label>
+        <label class="checkbox-line"><input type="checkbox" name="allow_batch_add_stats" value="1"{}> 开放自助批量加点</label>
+        <label class="checkbox-line"><input type="checkbox" name="allow_self_unstuck" value="1"{}> 开放自助脱离卡死</label>
+        <label class="checkbox-line"><input type="checkbox" name="allow_self_clear_pk" value="1"{}> 开放自助洗红</label>
+      </div>
+      <div class="form-row">
+        <div class="field">
+          <label for="st_rst_lim">每日洗点/切换预设上限（0=不限）</label>
+          <input type="number" id="st_rst_lim" name="daily_stat_reset_limit" value="{}" min="0" max="999">
+        </div>
+        <div class="field">
+          <label for="st_rst_ft">洗点/切换收费方式</label>
+          <select id="st_rst_ft" name="stat_reset_fee_type">
+            <option value="free"{}>免费（默认）</option>
+            <option value="Zen"{}>金币 (Zen)</option>
+            <option value="WCoinC"{}>WCoin (C)</option>
+            <option value="WCoinP"{}>WCoin (P)</option>
+            <option value="GoblinPoints"{}>哥布林积分</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="st_rst_fa">洗点收费金额（免费填 0）</label>
+          <input type="number" id="st_rst_fa" name="stat_reset_fee_amount" value="{}" min="0" max="2000000000">
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="field">
+          <label for="st_pk_ft">洗红收费方式</label>
+          <select id="st_pk_ft" name="clear_pk_fee_type">
+            <option value="free"{}>免费（默认）</option>
+            <option value="Zen"{}>金币 (Zen)</option>
+            <option value="WCoinC"{}>WCoin (C)</option>
+            <option value="GoblinPoints"{}>哥布林积分</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="st_pk_fa">洗红收费金额</label>
+          <input type="number" id="st_pk_fa" name="clear_pk_fee_amount" value="{}" min="0" max="2000000000">
+        </div>
+        <div class="field">
+          <label for="st_map_sec">各地图在线监控默认刷新间隔（秒，0=手动）</label>
+          <input type="number" id="st_map_sec" name="live_map_refresh_secs" value="{}" min="0" max="600">
+        </div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">保存站点与自助规则设置</button>
     </form>
   </section>
 </div>"#,
@@ -2177,7 +2360,25 @@ pub fn admin_announcements_page(
         esc(s.banner_notice.as_deref().unwrap_or("")),
         esc(&s.register_closed_message),
         if s.allow_registration { " checked" } else { "" },
-        if s.allow_redeem { " checked" } else { "" }
+        if s.allow_redeem { " checked" } else { "" },
+        if s.show_home_highlights { " checked" } else { "" },
+        if s.allow_stat_reset { " checked" } else { "" },
+        if s.allow_batch_add_stats { " checked" } else { "" },
+        if s.allow_self_unstuck { " checked" } else { "" },
+        if s.allow_self_clear_pk { " checked" } else { "" },
+        s.daily_stat_reset_limit,
+        if s.stat_reset_fee_type == "free" { " selected" } else { "" },
+        if s.stat_reset_fee_type == "Zen" { " selected" } else { "" },
+        if s.stat_reset_fee_type == "WCoinC" { " selected" } else { "" },
+        if s.stat_reset_fee_type == "WCoinP" { " selected" } else { "" },
+        if s.stat_reset_fee_type == "GoblinPoints" { " selected" } else { "" },
+        s.stat_reset_fee_amount,
+        if s.clear_pk_fee_type == "free" { " selected" } else { "" },
+        if s.clear_pk_fee_type == "Zen" { " selected" } else { "" },
+        if s.clear_pk_fee_type == "WCoinC" { " selected" } else { "" },
+        if s.clear_pk_fee_type == "GoblinPoints" { " selected" } else { "" },
+        s.clear_pk_fee_amount,
+        s.live_map_refresh_secs
     );
 
     body.push_str(&format!(r#"<section class="card"><div class="card-head"><h2>{}<span>已发布公告列表</span></h2></div>"#, icons::scroll(16)));
@@ -2327,7 +2528,7 @@ fn char_status_badge(status: i32) -> String {
 fn hero_state_badge(state: i32) -> String {
     let cls = match state {
         1 | 2 => "badge-blue",
-        4 | 5 | 6 => "badge-red",
+        4..=6 => "badge-red",
         _ => "badge-gray",
     };
     format!(r#"<span class="badge {cls}">{}</span>"#, hero_state_label(state))

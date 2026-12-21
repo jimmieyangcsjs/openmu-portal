@@ -13,7 +13,7 @@ use crate::catalog::{
 use crate::db::NewCharacterSnapshot;
 use crate::grid::{allocate_slots, GridSpec, ItemFootprint, OccupiedItem};
 use crate::stats::{
-    ClassStatMeta, CurrentStats, EquippedItemReq, StatConstValue, StatRelationship,
+    CurrentStats, EquippedItemReq, StatConstValue, StatRelationship,
 };
 
 // OpenMU Stats.cs 固定 AttributeDefinition GUID
@@ -809,7 +809,7 @@ impl OpenMuPg {
             return Err("未找到该角色。".to_string());
         };
 
-        let state_rem = if p.hero_state == 3 && p.pk_count == 0 { 0 } else { 0 };
+        let state_rem = 0;
         sqlx::query(
             r#"
             UPDATE data."Character"
@@ -1250,7 +1250,8 @@ impl OpenMuPg {
         .fetch_all(&self.pool)
         .await
         .unwrap_or_default();
-        let raw_rels: Vec<(Option<Uuid>, Option<Uuid>, Option<Uuid>, f32, i32)> = sqlx::query_as(
+        type RawRelRow = (Option<Uuid>, Option<Uuid>, Option<Uuid>, f32, i32);
+        let raw_rels: Vec<RawRelRow> = sqlx::query_as(
             r#"SELECT "CharacterClassId", "InputAttributeId", "TargetAttributeId", "InputOperand"::float4, "InputOperator"::int4 FROM config."AttributeRelationship" WHERE "CharacterClassId" IS NOT NULL"#,
         )
         .fetch_all(&self.pool)

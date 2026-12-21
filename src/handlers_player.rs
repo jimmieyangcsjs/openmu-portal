@@ -692,12 +692,13 @@ pub async fn character_preset_apply_post(
         return redirect_with_msg(&back, "err", &e);
     }
 
-    let presets = state
+    let Some(preset) = state
         .db
-        .list_stat_presets(&sess.login_name, &char_id_str)
+        .get_stat_preset(preset_id, &sess.login_name, &char_id_str)
         .await
-        .unwrap_or_default();
-    let Some(preset) = presets.into_iter().find(|p| p.id == preset_id) else {
+        .ok()
+        .flatten()
+    else {
         return redirect_with_msg(&back, "err", "未找到目标加点预设。");
     };
 

@@ -151,6 +151,7 @@ impl PageBoard {
         None
     }
 
+    #[allow(dead_code)]
     fn free_cells(&self) -> usize {
         self.occupied.iter().filter(|&&used| !used).count()
     }
@@ -223,6 +224,7 @@ pub fn allocate_slots(
     Ok(assigned)
 }
 
+#[allow(dead_code)]
 pub fn count_free_cells(spec: &GridSpec, existing: &[OccupiedItem]) -> usize {
     build_boards(spec, existing)
         .iter()
