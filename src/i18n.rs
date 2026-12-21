@@ -134,8 +134,44 @@ pub fn guild_position_label(pos: i16) -> &'static str {
     }
 }
 
+/// 解析 OpenMU `LocalizedString` 多语言编码格式，例如：
+/// `Dark Knight||de=Dunkler Ritter||zh-CN=剑士||@src=CharacterClassNames/DarkKnight||@stamp=5594df9b`
+/// 返回 `(基础英文名, 优先简体中文译文)`；若不含 `||` 则直接返回 `(raw.trim(), None)`。
+pub fn parse_localized_string(raw: &str) -> (&str, Option<&str>) {
+    let trimmed = raw.trim();
+    if !trimmed.contains("||") {
+        return (trimmed, None);
+    }
+    let mut parts = trimmed.split("||");
+    let base = parts.next().unwrap_or(trimmed).trim();
+    let mut zh_cn: Option<&str> = None;
+    let mut zh_any: Option<&str> = None;
+    for part in parts {
+        let p = part.trim();
+        if p.is_empty() || p.starts_with('@') {
+            continue;
+        }
+        if let Some((lang, val)) = p.split_once('=') {
+            let val = val.trim();
+            if val.is_empty() {
+                continue;
+            }
+            let lang_lower = lang.trim().to_ascii_lowercase();
+            if matches!(lang_lower.as_str(), "zh-cn" | "zh_cn" | "zh-hans" | "zh_hans") {
+                zh_cn = Some(val);
+            } else if zh_any.is_none()
+                && (lang_lower == "zh" || lang_lower.starts_with("zh-") || lang_lower.starts_with("zh_"))
+            {
+                zh_any = Some(val);
+            }
+        }
+    }
+    (base, zh_cn.or(zh_any))
+}
+
 pub fn class_name_zh(name: &str) -> String {
-    let mapped = match name {
+    let (base, embedded_zh) = parse_localized_string(name);
+    let mapped = match base {
         "Dark Wizard" => "魔法师",
         "Soul Master" => "魔导师",
         "Grand Master" => "神导师",
@@ -154,7 +190,7 @@ pub fn class_name_zh(name: &str) -> String {
         "Dimension Master" => "召唤巫师",
         "Rage Fighter" => "格斗家",
         "Fist Master" => "格斗大师",
-        _ => return name.to_string(),
+        _ => return embedded_zh.unwrap_or(base).to_string(),
     };
     mapped.to_string()
 }
@@ -179,10 +215,14 @@ pub fn map_name_zh_with(map_name: Option<&str>, overrides: &HashMap<(String, Str
     let Some(name) = map_name else {
         return "未知地图".to_string();
     };
-    if let Some(ov) = overrides.get(&("map".to_string(), name.to_string())) {
+    let (base, embedded_zh) = parse_localized_string(name);
+    if let Some(ov) = overrides
+        .get(&("map".to_string(), name.to_string()))
+        .or_else(|| overrides.get(&("map".to_string(), base.to_string())))
+    {
         return ov.clone();
     }
-    let mapped = match name {
+    let mapped = match base {
         "Lorencia" => "勇者大陆",
         "Dungeon" => "地下城",
         "Devias" => "冰风谷",
@@ -230,7 +270,7 @@ pub fn map_name_zh_with(map_name: Option<&str>, overrides: &HashMap<(String, Str
                 .replace("Double Goer", "生魂广场")
         }
         s if s.starts_with("Imperial Guardian") => return s.replace("Imperial Guardian", "帝国要塞"),
-        _ => return name.to_string(),
+        _ => return embedded_zh.unwrap_or(base).to_string(),
     };
     mapped.to_string()
 }
@@ -253,13 +293,17 @@ pub fn event_name_zh(name: &str) -> String {
 }
 
 pub fn event_name_zh_with(name: &str, overrides: &HashMap<(String, String), String>) -> String {
-    if let Some(ov) = overrides.get(&("event".to_string(), name.to_string())) {
+    let (base, embedded_zh) = parse_localized_string(name);
+    if let Some(ov) = overrides
+        .get(&("event".to_string(), name.to_string()))
+        .or_else(|| overrides.get(&("event".to_string(), base.to_string())))
+    {
         return ov.clone();
     }
-    if let Some(zh) = i18n_data::lookup_event_zh(name) {
+    if let Some(zh) = i18n_data::lookup_event_zh(base) {
         return zh.to_string();
     }
-    name.to_string()
+    embedded_zh.unwrap_or(base).to_string()
 }
 
 pub fn server_name_zh(name: &str) -> String {
@@ -290,6 +334,7 @@ pub fn item_name_zh(
     raw_name: &str,
     overrides: &HashMap<(String, String), String>,
 ) -> String {
+    let (base, embedded_zh) = parse_localized_string(raw_name);
     if let (Some(g), Some(n)) = (group, number) {
         let key = format!("{g}:{n}");
         if let Some(ov) = overrides.get(&("item".to_string(), key)) {
@@ -299,33 +344,40 @@ pub fn item_name_zh(
             return zh.to_string();
         }
     }
-    if let Some(ov) = overrides.get(&("item".to_string(), raw_name.to_string())) {
-        return ov.clone();
-    }
-    if let Some(zh) = i18n_data::lookup_item_by_name(raw_name) {
-        return zh.to_string();
-    }
-    raw_name.to_string()
-}
-
-pub fn ancient_set_zh(name: &str, overrides: &HashMap<(String, String), String>) -> String {
     if let Some(ov) = overrides
-        .get(&("ancient_set".to_string(), name.to_string()))
-        .or_else(|| overrides.get(&("ancient".to_string(), name.to_string())))
+        .get(&("item".to_string(), raw_name.to_string()))
+        .or_else(|| overrides.get(&("item".to_string(), base.to_string())))
     {
         return ov.clone();
     }
-    if let Some(zh) = i18n_data::lookup_ancient_set(name) {
+    if let Some(zh) = i18n_data::lookup_item_by_name(base) {
         return zh.to_string();
     }
-    name.to_string()
+    embedded_zh.unwrap_or(base).to_string()
+}
+
+pub fn ancient_set_zh(name: &str, overrides: &HashMap<(String, String), String>) -> String {
+    let (base, embedded_zh) = parse_localized_string(name);
+    if let Some(ov) = overrides
+        .get(&("ancient_set".to_string(), name.to_string()))
+        .or_else(|| overrides.get(&("ancient_set".to_string(), base.to_string())))
+        .or_else(|| overrides.get(&("ancient".to_string(), name.to_string())))
+        .or_else(|| overrides.get(&("ancient".to_string(), base.to_string())))
+    {
+        return ov.clone();
+    }
+    if let Some(zh) = i18n_data::lookup_ancient_set(base) {
+        return zh.to_string();
+    }
+    embedded_zh.unwrap_or(base).to_string()
 }
 
 pub fn attribute_name_zh(name: &str) -> String {
-    if let Some(zh) = i18n_data::lookup_attribute_zh(name) {
+    let (base, embedded_zh) = parse_localized_string(name);
+    if let Some(zh) = i18n_data::lookup_attribute_zh(base) {
         return zh.to_string();
     }
-    name.to_string()
+    embedded_zh.unwrap_or(base).to_string()
 }
 
 pub fn slot_label(slot: i32) -> &'static str {
@@ -361,10 +413,14 @@ pub fn option_type_zh(t: &str) -> String {
 }
 
 pub fn option_type_zh_with(t: &str, overrides: &HashMap<(String, String), String>) -> String {
-    if let Some(ov) = overrides.get(&("option".to_string(), t.to_string())) {
+    let (base, embedded_zh) = parse_localized_string(t);
+    if let Some(ov) = overrides
+        .get(&("option".to_string(), t.to_string()))
+        .or_else(|| overrides.get(&("option".to_string(), base.to_string())))
+    {
         return ov.clone();
     }
-    match t {
+    match base {
         "Option" => "追加属性".to_string(),
         "Excellent Option" => "卓越属性".to_string(),
         "Ancient Option" | "Ancient Bonus" | "Ancient Bonus Option" => "套装属性".to_string(),
@@ -379,7 +435,7 @@ pub fn option_type_zh_with(t: &str, overrides: &HashMap<(String, String), String
         "Black Fenrir Option" => "黑炎狼兽属性（攻击增强）".to_string(),
         "Gold Fenrir Option" => "金炎狼兽属性（全能增强）".to_string(),
         "Dark Horse Option" => "黑王马属性".to_string(),
-        other => other.to_string(),
+        other => embedded_zh.unwrap_or(other).to_string(),
     }
 }
 
@@ -438,5 +494,35 @@ mod tests {
         overrides.insert(("event".to_string(), "BloodCastleStartPlugIn".to_string()), "血色城堡（活动版）".to_string());
         assert_eq!(item_name_zh(Some(14), Some(13), "Jewel of Bless", &overrides), "至尊祝福宝石");
         assert_eq!(event_name_zh_with("BloodCastleStartPlugIn", &overrides), "血色城堡（活动版）");
+    }
+
+    #[test]
+    fn strips_openmu_localized_string_pipe_metadata() {
+        let empty = HashMap::new();
+        assert_eq!(
+            class_name_zh("Dark Knight||de=Dunkler Ritter||zh-CN=剑士||@src=CharacterClassNames/DarkKnight||@stamp=5594df9b"),
+            "剑士"
+        );
+        assert_eq!(
+            map_name_zh(Some("Lorencia||zh-CN=勇者大陆||@src=MapNames/Lorencia||@stamp=47cb3df4")),
+            "勇者大陆"
+        );
+        assert_eq!(
+            map_name_zh(Some("CustomMap||de=Test||zh-CN=自定义秘境||@src=MapNames/Custom||@stamp=1234")),
+            "自定义秘境"
+        );
+        assert_eq!(
+            item_name_zh(
+                None,
+                None,
+                "Mystery Orb||zh-CN=神秘宝珠||@src=ItemNames/MysteryOrb||@stamp=abcd",
+                &empty
+            ),
+            "神秘宝珠"
+        );
+        assert_eq!(
+            event_name_zh("Golden Invasion||zh-CN=黄金部队||@src=Events/Golden||@stamp=1111"),
+            "黄金部队入侵"
+        );
     }
 }

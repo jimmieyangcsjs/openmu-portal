@@ -586,10 +586,15 @@ impl OpenMuCatalog {
     }
 
     pub fn class_meta_for(&self, class_name: &str) -> ClassStatMeta {
-        if let Some(meta) = self.classes_by_name.get(class_name) {
+        let (base, _) = crate::i18n::parse_localized_string(class_name);
+        if let Some(meta) = self
+            .classes_by_name
+            .get(class_name)
+            .or_else(|| self.classes_by_name.get(base))
+        {
             return meta.clone();
         }
-        default_class_meta(class_name)
+        default_class_meta(base)
     }
 }
 
