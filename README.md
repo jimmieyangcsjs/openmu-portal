@@ -1,6 +1,6 @@
 # OpenMU Portal — 简体中文玩家门户与运营控制台
 
-基于 **Rust（`Axum 0.8` + `Tokio` + `reqwest/rustls` + `sqlx/SQLite & PostgreSQL`）** 构建的轻量级 **OpenMU 简体中文玩家门户、兑换码系统与 8 模块运营控制台**。
+基于 **Rust（`Axum 0.8` + `Tokio` + `reqwest/rustls` + `sqlx/SQLite & PostgreSQL`）** 构建的轻量级 **OpenMU 简体中文玩家门户、多物品礼包兑换系统与 11 模块运营控制台**。
 
 编译产物为单个精简二进制文件（非 root 容器运行），**零外部 CDN、无 Node.js / Python 运行时依赖**，常驻内存约 5～15 MB，适合家用 Linux / Rocky Linux 服务器通过 Docker + Portainer + Nginx Proxy Manager 部署。
 
@@ -25,6 +25,7 @@
 - [安全设计说明](#安全设计说明)
 - [常见问题排查](#常见问题排查)
 - [目录结构与本地测试](#目录结构与本地测试)
+- [后续优化与延后处理项（Backlog）](#后续优化与延后处理项backlog)
 
 ---
 
@@ -34,13 +35,17 @@
 flowchart LR
   User["玩家 / 管理员浏览器"] -->|"HTTPS"| NPM["Nginx Proxy Manager"]
   NPM -->|"Docker 内网 (npm_default)"| Portal["openmu-portal (Rust)"]
-  Portal -->|"SQLite 持久化 (/data/portal.db)"| SQLite[("兑换码 / 公告 / 设置 / 审计")]
-  Portal -->|"HTTP + X-Api-Key (npm_default)"| OpenMU["openmu-server (OpenMU API)"]
-  Portal -.->|"可选直连 (独立内部网络)"| PG[("openmu-postgres (PostgreSQL)")]
+  Portal -->|"SQLite v2 (/data/portal.db)"| SQLite[("兑换码 / 礼包模板 / 加点预设 / 收益快照 / 汉化覆盖 / 公告 / 审计")]
+  Portal -->|"HTTP + X-Api-Key (npm_default)"| OpenMU["openmu-server (WebManager / CashShop / Operator / 可选 MCP)"]
+  Portal -.->|"可选直连 (独立内部网络)"| PG[("openmu-postgres (动态目录 / 2D 格子 / 角色与属性管理)")]
 ```
 
-- **默认模式（零侵入）**：仅通过 OpenMU 官方 HTTP API 通信（`Web Manager` 必填，`Cash Shop` / `Operator` 可选），无需连接游戏数据库即可使用注册、登录、改密、排行、活动、兑换码发币、公告、设置与审计功能。
-- **增强模式（可选）**：接入 OpenMU PostgreSQL 所在内部网络并配置 `OPENMU_PG_URL`，额外解锁全量账号查询/筛选/批量封禁、账号与角色深度编辑、洗红名、地图传送、解散战盟以及安全删除角色与账号。**无需修改或重编译 OpenMU 镜像**，也不向宿主机或 `npm_default` 暴露数据库端口。
+- **默认模式（零侵入）**：仅通过 OpenMU 官方 HTTP API 通信（`Web Manager` 必填，`Cash Shop` / `Operator` 可选），无需连接游戏数据库即可使用注册、登录、改密、排行、全汉化活动预告、商城币单码/批量兑换、公告、设置与审计功能。
+- **增强模式（推荐）**：接入 OpenMU PostgreSQL 所在内部网络并配置 `OPENMU_PG_URL`，额外解锁：
+  - **多物品组合礼包与 GM 直发**：随 OpenMU 服务端动态同步道具/属性/套装/镶嵌/限时目录，支持单码或批量预览确认兑换，自选「公共仓库」或「指定角色背包」并自动执行 2D 格子碰撞与离线预检（不吞码）。
+  - **玩家角色管理工作台**：周期收益快照趋势图（今日 / 近 7 天 / 近 30 天）、零误差守恒洗点（完整保留 1/2/3 转任务、果实与转生赠点）、自助批量加点、OpenMU 实时加点模拟器（含装备穿戴需求红字预警）、最多 10 套加点预设切换、脱离卡死、自助洗红与转生进度预览。
+  - **运维深度管理与实时监控**：各地图在线玩家实时监控与 256×256 坐标雷达图（开启 `OPENMU_MCP_ENABLED=true` 可读内存实时坐标，否则自动回退 `/api/status` + PG 存档坐标）、道具目录热同步与在线补译、全量账号查询/批量封禁、账号角色深度编辑与安全删除。
+  - **零侵入部署**：**无需修改或重编译 OpenMU 镜像**，也不向宿主机或 `npm_default` 暴露 PostgreSQL 端口。
 
 ---
 
@@ -88,7 +93,8 @@ flowchart LR
 
 1. 已部署包含 **`Web Manager`** API 密钥角色的最新 `MUnique/OpenMU` 服务端（若「权限角色」下拉框只有 `Viewer / Operator / Administrator / Cash Shop`，请先升级 OpenMU 镜像或从最新源码构建）。
 2. 服务器已安装 Docker（以及可选的 Portainer 与 Nginx Proxy Manager），`openmu-portal` 能通过 Docker 网络访问 `openmu-server`。
-3. （可选）如需启用 `/admin/accounts` 账号与角色管理及删除功能，需能够访问 OpenMU 的 PostgreSQL 容器（如 `openmu-postgres:5432`）。
+3. （推荐）如需启用多物品礼包兑换/GM 直发、角色管理工作台（周期收益、守恒洗点、批量加点、预设）、动态道具目录同步、各地图在线监控以及 `/admin/accounts` 账号角色管理功能，需接入 OpenMU 的 PostgreSQL 容器（如 `openmu-postgres:5432`）并配置 `OPENMU_PG_URL` 与 `OPENMU_OPERATOR_KEY`。
+4. （可选）若希望 `/admin/live-map` 显示 OpenMU 服务端内存级实时坐标，可在 OpenMU 开启 MCP 服务后配置 `OPENMU_MCP_ENABLED=true`。
 
 ---
 
@@ -102,14 +108,16 @@ flowchart LR
 | `OPENMU_API_BASE` | 否 | `http://openmu-server:8080/api/website` | OpenMU 网站 API 基础地址 |
 | `OPENMU_ROOT_URL` | 否 | 自动从 `OPENMU_API_BASE` 推导 | OpenMU 根地址（用于 `Cash Shop` / `Operator` API） |
 | `OPENMU_CASHSHOP_KEY` | 否 | 空 | OpenMU **`Cash Shop`** 角色 API 密钥，启用余额与待领取记录查询 |
-| `OPENMU_OPERATOR_KEY` | 否 | 空 | OpenMU **`Operator`** 角色 API 密钥，启用全服公告、在线检测、强制踢下线、封禁与重置密码 |
-| `OPENMU_PG_URL` | 否 | 空 | OpenMU PostgreSQL 连接串，如 `postgres://postgres:密码@openmu-postgres:5432/openmu` |
+| `OPENMU_OPERATOR_KEY` | 否 | 空 | OpenMU **`Operator`** 角色 API 密钥，启用在线离线强校验、地图在线监控、全服公告、强制踢下线、封禁与重置密码 |
+| `OPENMU_PG_URL` | 否 | 空 | OpenMU PostgreSQL 连接串，如 `postgres://postgres:密码@openmu-postgres:5432/openmu`，启用道具礼包发放、角色工作台、动态目录同步与账号角色深度管理 |
+| `OPENMU_MCP_ENABLED` | 否 | `false` | 是否启用 OpenMU MCP 实时坐标通道；未开启或 MCP 不可用时自动回退为 `/api/status` + PG 存档坐标 |
+| `OPENMU_MCP_URL` | 否 | 自动推导为 `{OPENMU_ROOT_URL}/mcp` | 自定义 OpenMU MCP 端点 URL（填写后自动启用 MCP 通道） |
 | `OPENMU_TIMEOUT_SECS` | 否 | `10` | 调用 OpenMU API 超时秒数（自动限制在 `3..=60`） |
 | `LISTEN_ADDR` | 否 | `0.0.0.0:3000` | HTTP 监听地址与端口 |
-| `DATABASE_PATH` | 否 | `/data/portal.db` | 门户自身 SQLite 文件路径 |
+| `DATABASE_PATH` | 否 | `/data/portal.db` | 门户自身 SQLite 文件路径（自动无损升级至 v2 schema） |
 | `SITE_TITLE` | 否 | `奇迹MU 玩家门户` | 默认站点标题（可在后台动态覆盖） |
-| `GAME_DOMAIN` | 否 | `mu.example.com` | 默认展示的游戏连接域名（可在后台动态覆盖） |
-| `GAME_PORT` | 否 | `44406` | 默认展示的游戏连接端口（可在后台动态覆盖） |
+| `GAME_DOMAIN` | 否 | `mu.example.com` | 兼容保留配置（**玩家前台已全面隐藏服务器地址与端口**，不会向前端输出） |
+| `GAME_PORT` | 否 | `44406` | 兼容保留配置（**玩家前台已全面隐藏服务器地址与端口**，不会向前端输出） |
 | `CLIENT_DOWNLOAD_URL` | 否 | 空 | 客户端下载链接（仅允许 `http://` 或 `https://`） |
 | `ANNOUNCEMENT` | 否 | 空 | 首页顶部横幅默认提示（可在后台动态覆盖） |
 | `ALLOW_REGISTRATION` | 否 | `true` | 默认是否开放玩家自助注册（可在后台动态覆盖） |
@@ -216,6 +224,8 @@ flowchart LR
          OPENMU_CASHSHOP_KEY: ${OPENMU_CASHSHOP_KEY:-}
          OPENMU_OPERATOR_KEY: ${OPENMU_OPERATOR_KEY:-}
          OPENMU_PG_URL: ${OPENMU_PG_URL:-}
+         OPENMU_MCP_ENABLED: ${OPENMU_MCP_ENABLED:-false}
+         OPENMU_MCP_URL: ${OPENMU_MCP_URL:-}
          ADMIN_PASSWORD: ${ADMIN_PASSWORD}
          SESSION_SECRET: ${SESSION_SECRET}
          COOKIE_SECURE: ${COOKIE_SECURE:-true}
@@ -288,9 +298,16 @@ docker cp openmu-portal:/data/portal.db ./portal-backup-$(date +%Y%m%d).db
 
 ## 安全设计说明
 
-- **兑换码防重刷**：SQLite `BEGIN IMMEDIATE` 原子预占库存与唯一流水号 `portal-<uuid>`，调用 OpenMU 幂等接口；`4xx` 确定性失败自动回滚名额，超时 / `5xx` 标记为「待核对」，保留名额供管理员一键幂等重试，不双发也不吞码。
-- **会话与表单安全**：HMAC-SHA256 签名 `HttpOnly` + `SameSite=Lax` Cookie、所有 POST 均做常量时间 CSRF 校验、纯 Rust SVG 验证码一次性消费、按 IP / 账号内存限流、所有动态 HTML 严格转义防 XSS。
-- **数据库与删号安全**：PostgreSQL 不接入 `npm_default` 或宿主机端口；删号/删角/修改属性前若配置了 `OPENMU_OPERATOR_KEY` 会强制校验离线状态；删除账号、删除角色和解散战盟均需原生 `<dialog>` **输入精确名称二次确认** + 服务端再次校验 + 事务清理孤儿 `ItemStorage` + 审计日志留痕。
+- **前台隐匿服务器地址与端口**：玩家前台全部页面（含首页、登录、个人中心与脚本数据）均不输出游戏服务器域名/IP 与端口，改以实时在线脉搏、线路健康度与活动倒计时等动态态势替代。
+- **多物品组合礼包防重刷 & 零吞码**：
+  - 兑换前强制展示物品/货币明细与已使用状态；含游戏内道具或 Zen 的礼包在预占名额**之前**校验目标账号离线状态与 2D 网格连续空位，不满足条件直接拦截提示且**绝不消耗兑换码**。
+  - SQLite `BEGIN IMMEDIATE` 原子预占库存与唯一流水号 `portal-<uuid>`；混合礼包独立记录 `item_delivered` 与 `coin_delivered` 阶段状态，单码/批量兑换出现超时或部分失败时标记为「待核对」，管理员在 `/admin/logs` 执行幂等重试时跳过已完成阶段，**绝不双发道具或商城币**。
+- **零误差守恒洗点与自助防护**：
+  - 写属性前通过 `Operator` 接口执行 **Fail-Closed 离线检测**（检测不可用时宁可拒绝也不盲写），并在 PostgreSQL 内以 `SELECT ... FOR UPDATE` 行锁保护角色记录。
+  - 洗点采用守恒恒等式 `new_pool = old_pool + Σ(old_stat - class_base_stat)`，自动完整保留 1/2/3 转任务、果实与转生插件的全部赠点，不漏点也不多点；支持后台配置免费洗点/切预设的每日次数上限与费用，并在失败时自动退还商城币。
+- **会话、表单与导出安全**：HMAC-SHA256 签名 `HttpOnly` + `SameSite=Lax` Cookie、所有 POST 均做常量时间 CSRF 校验、纯 Rust SVG 验证码一次性消费、按 IP / 账号内存限流、所有动态 HTML 严格转义防 XSS、CSV 导出自动中和 `= / + / - / @` 公式注入。
+- **实时地图监控性能保护**：`/admin/live-map` 内置 5 秒服务端全局缓存与 3 秒手动刷新冷却，防止高并发轮询压垮服务端；支持可调刷新间隔（手动 / 15s / 30s / 60s / 120s）并在浏览器标签页切至后台时自动暂停轮询。
+- **数据库与删号安全**：PostgreSQL 不接入 `npm_default` 或宿主机端口；删号/删角/解散战盟均需原生 `<dialog>` **输入精确名称二次确认** + 服务端再次校验 + 事务清理孤儿 `ItemStorage` + 审计日志留痕。
 - **密钥管理**：请勿将 `OPENMU_API_KEY`、`OPENMU_CASHSHOP_KEY`、`OPENMU_OPERATOR_KEY`、`OPENMU_PG_URL`、`ADMIN_PASSWORD`、`SESSION_SECRET` 提交至仓库。如需进一步加固管理后台，可在 NPM 的 **Custom Locations** 为 `/admin` 配置 Access List 或内网 IP 白名单。
 
 ---
@@ -304,6 +321,12 @@ docker cp openmu-portal:/data/portal.db ./portal-backup-$(date +%Y%m%d).db
 - **`OPENMU_PG_URL` 连接失败？**
   1. 确认 `openmu-portal` 与 `openmu-postgres` 在同一个 Docker 内部网络（用 `docker inspect openmu-postgres` 核对真实网络名）。
   2. 若数据库密码含有 `@` `:` `/` `?` `#` `%` 等特殊字符，需先做 URL 编码（例如 `@` → `%40`）。
+- **OpenMU 升级版本后，新增道具、地图或转生插件配置未立即出现在后台？**
+  前往 `/admin/catalog` 点击「立即同步目录」，系统会直接从 OpenMU PostgreSQL `config.*` 表重新拉取最新定义，并在同一页面支持对新道具进行在线简体中文补译。
+- **兑换含道具/Zen 的兑换码提示「角色在线」或「空间不足」？**
+  写入游戏内物品与金币前必须先彻底退出游戏角色，并确认所选目标（公共仓库 8×15 或指定角色主背包 8×8）具备足够的连续空闲格子且 Zen 未超 20 亿上限；拦截失败时**不会消耗兑换码**，清理背包或下线后可重新兑换。
+- **各地图在线监控显示「存档坐标」而非「实时坐标」？**
+  未开启 MCP 时，系统会自动使用 `Operator` 的 `/api/status` 在线列表结合 PG 存档坐标展示（离线安全且零侵入）；如需服务端内存级实时坐标，请在 OpenMU 启用 MCP 服务后配置 `OPENMU_MCP_ENABLED=true`。
 - **删除账号或角色时提示「战盟盟主」无法删除？**
   先在账号详情页该角色所在行点击「解散」解散战盟，再执行删除。
 - **修改角色属性或金币后又变回原样？**
@@ -321,27 +344,61 @@ openmu-portal/
 ├── Dockerfile                  # 多阶段构建（rust:1-bookworm → debian:bookworm-slim）
 ├── docker-compose.yml          # Portainer / Compose 模板
 ├── .env.example                # 环境变量示例
+├── docs/superpowers/           # 架构升级设计文档与实现计划归档
 ├── src/
-│   ├── main.rs                 # 路由注册与优雅停机
-│   ├── config.rs               # 环境变量加载与校验
-│   ├── db.rs                   # SQLite（兑换码 / 日志 / 公告 / 设置 / 审计）
-│   ├── openmu.rs               # OpenMU HTTP API 客户端（WebManager / CashShop / Operator）
-│   ├── pg.rs                   # OpenMU PostgreSQL 直连管理（可选）
-│   ├── handlers.rs             # 前台与 8 模块后台路由处理器
-│   ├── views.rs                # 服务端 HTML 渲染（前后台双主题）
+│   ├── main.rs                 # 路由注册、后台状态装配与优雅停机
+│   ├── config.rs               # 环境变量加载与校验（含 MCP 配置推导）
+│   ├── db.rs                   # SQLite v2 无损迁移（礼包码 / 模板 / 预设 / 快照 / 汉化覆盖 / 公告 / 审计）
+│   ├── catalog.rs              # 动态同步 OpenMU PG config.* 道具/职业/地图/转生目录
+│   ├── grid.rs                 # OpenMU 公共仓库 (8×15) 与角色主背包 (8×8) 2D 网格碰撞分配器
+│   ├── stats.rs                # 零误差守恒洗点、批量加点、预设校验与装备穿戴需求计算
+│   ├── redeem.rs               # 多物品组合礼包与批量预览确认兑换引擎（含幂等重试）
+│   ├── snapshots.rs            # 角色周期收益快照采集与今日/7日/30日差值聚合
+│   ├── live_map.rs             # 各地图在线监控服务（MCP/Status 双通道、5s 缓存、3s 冷却）
+│   ├── openmu.rs               # OpenMU HTTP/MCP 客户端（WebManager / CashShop / Operator / MCP）
+│   ├── pg.rs                   # OpenMU PostgreSQL 原子事务操作（道具写入 / 洗点加点 / 角色与账号管理）
+│   ├── handlers.rs             # 核心前台与基础后台路由处理器
+│   ├── handlers_player.rs      # 玩家批量兑换预览确认与角色管理工作台处理器
+│   ├── handlers_admin_ext.rs   # 后台礼包制码器、模板库、GM 直发、目录汉化与地图监控处理器
+│   ├── views.rs                # 服务端 HTML 渲染骨架（暗金前台 & OLED 后台双主题）
+│   ├── views_player.rs         # 玩家批量兑换预览、角色工作台、收益 SVG 与加点模拟器视图
+│   ├── views_admin_ext.rs      # 后台制码器、模板库、GM 直发、目录补译与 256×256 雷达图视图
 │   ├── icons.rs                # 内联 SVG 矢量图标
-│   ├── i18n.rs                 # 简体中文映射与北京时间格式化
-│   └── security.rs             # HMAC 令牌 / 常量时间比较 / 验证码 / 限流 / 校验
+│   ├── i18n.rs                 # 简体中文翻译引擎与北京时间（UTC+8）格式化
+│   ├── i18n_data.rs            # OpenMU 活动 / 道具 / 词条 / 套装完整简体中文词典
+│   └── security.rs             # HMAC 令牌 / 常量时间比较 / 验证码 / 限流 / XSS 与 CSV 防护
 └── static/
     ├── style.css               # 暗金前台 & OLED 后台样式
-    └── app.js                  # 确认弹窗 / 批量操作 / 校验播报 / Toast
+    └── app.js                  # 确认弹窗 / 实时加点模拟器 / 礼包构建器 / 地图监控轮询 / Toast
 ```
 
-运行本地单元测试：
+运行本地单元测试与静态检查（当前包含 42 项核心单元测试）：
 
 ```bash
 cargo test
+cargo clippy --all-targets -- -D warnings
+cargo build --release
 ```
+
+---
+
+## 后续优化与延后处理项（Backlog）
+
+以下为当前版本代码审查中识别的非阻塞小幅优化项，不影响核心功能与数据安全，记录在此方便后续版本按需跟进：
+
+- [ ] **无备注兑换码批次快捷筛选对齐**（`src/db.rs`、`src/views_admin_ext.rs`）：B5 批次汇总看板将空备注聚合为 `'(未分组)'`，后续可将「查看本批」链接同步支持按空备注精确筛选。
+- [ ] **后台概览累计发币统计展开组合包**（`src/db.rs`）：`get_stats` 当前按 `redeem_logs.coin_type` 汇总发放总额，后续可将 `Bundle` 类型记录内部包含的商城币金额一并计入总览 KPI。
+- [ ] **混合礼包商城币 4xx 拒绝文案细化**（`src/redeem.rs`）：当组合包内道具/Zen 已写入成功但后续商城币发放被服务端 `4xx` 确定性拒绝时，进一步细化提示文案区分「明确拒绝」与「超时待核对」。
+- [ ] **加点预设名称长度与单项上限前后端一致**（`src/views_player.rs`、`src/handlers_player.rs`）：统一前端输入框 `maxlength`（当前 32）与后端校验上限（当前 30），并按职业真实 `class_meta.max_stat_value` 替代硬编码 `65535` 钳位。
+- [ ] **内嵌脚本 JSON 与复制按钮安全加固**（`src/views_player.rs`、`src/views_admin_ext.rs`、`src/views.rs`）：在 `escape_script_json` 中补充转义 `<!--`、`-->`、`\u2028`、`\u2029`，并将内联 `onclick="copyLiteral(...)"` 统一迁移为 `data-copy` 事件委托。
+- [ ] **转生进度预览累加模式总点数展示**（`src/catalog.rs`）：当 OpenMU 转生插件配置为 `points_tiers` 为空且 `replace_points_per_reset == false`（累加模式）时，前端预览卡片补充展示累计总赠点数（仅影响前端预览展示，不影响守恒洗点算法）。
+- [ ] **实时地图监控雷达细节与并发微调**（`src/live_map.rs`、`static/app.js`、`src/catalog.rs`）：
+  - 跳过将无有效坐标（`map_number == -1`）的玩家绘制在 `(0, 0)` 点位；
+  - 雷达图区分 PK 红名玩家与 GM 角色标记配色，支持点击雷达点位高亮对应玩家明细行；
+  - 地图列表新增「仅看有人地图 / 全部地图」切换开关，展示 MCP 回退至存档坐标的具体原因，并将手动刷新冷却倒计时向上取整；
+  - 为后台懒加载目录刷新增加单飞（singleflight）互斥锁，避免并发请求重复拉取。
+
+---
 
 ## 许可
 

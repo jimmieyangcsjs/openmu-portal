@@ -28,8 +28,11 @@ services:
       OPENMU_CASHSHOP_KEY: ${OPENMU_CASHSHOP_KEY:-}
       # 可选：Operator 角色 API Key（启用后台全服公告、在线查询、踢下线、封禁/解封与重置密码）
       OPENMU_OPERATOR_KEY: ${OPENMU_OPERATOR_KEY:-}
-      # 可选：OpenMU PostgreSQL 连接串（启用后台完整账号/角色查看、编辑、删角、删号与解散战盟）
+      # 可选：OpenMU PostgreSQL 连接串（启用道具礼包发放、角色工作台、动态目录同步、地图坐标与账号角色深度管理）
       OPENMU_PG_URL: ${OPENMU_PG_URL:-}
+      # 可选：启用 OpenMU MCP 内存级实时坐标通道（默认 false，未开启时自动回退 /api/status + PG 存档坐标）
+      OPENMU_MCP_ENABLED: ${OPENMU_MCP_ENABLED:-false}
+      OPENMU_MCP_URL: ${OPENMU_MCP_URL:-}
 
       # 安全配置（在 Portainer 环境变量里填写强随机值）
       ADMIN_PASSWORD: ${ADMIN_PASSWORD}
