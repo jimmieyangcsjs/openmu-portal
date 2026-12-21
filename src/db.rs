@@ -368,64 +368,82 @@ impl Db {
             .map_err(|e| format!("检查 redeem_codes 列失败: {e}"))?;
         let has_reward_kind = code_cols.iter().any(|(_, n)| n == "reward_kind");
         if !has_reward_kind {
-            sqlx::query("PRAGMA foreign_keys = OFF")
-                .execute(&self.pool)
-                .await
-                .map_err(|e| e.to_string())?;
-            let mut tx = self
+            // 必须在同一条 SQLite 连接上关闭/恢复外键并执行重建事务，避免连接池串线导致 ON DELETE SET NULL 破坏历史记录
+            let mut conn = self
                 .pool
-                .begin_with("BEGIN IMMEDIATE")
+                .acquire()
                 .await
-                .map_err(|e| format!("开启 redeem_codes 迁移事务失败: {e}"))?;
-            sqlx::query(
-                r#"
-                CREATE TABLE redeem_codes_v2 (
-                    id               INTEGER PRIMARY KEY AUTOINCREMENT,
-                    code             TEXT    NOT NULL UNIQUE,
-                    coin_type        TEXT    NOT NULL DEFAULT 'WCoinC',
-                    amount           INTEGER NOT NULL DEFAULT 0 CHECK (amount >= 0),
-                    reward_kind      TEXT    NOT NULL DEFAULT 'coin',
-                    reward_payload   TEXT    NOT NULL DEFAULT '',
-                    template_id      INTEGER,
-                    max_uses         INTEGER NOT NULL DEFAULT 1 CHECK (max_uses > 0),
-                    used_count       INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
-                    per_account_once INTEGER NOT NULL DEFAULT 1 CHECK (per_account_once IN (0, 1)),
-                    note             TEXT    NOT NULL DEFAULT '',
-                    enabled          INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
-                    expires_at       TEXT,
-                    created_at       TEXT    NOT NULL
-                );
-                "#,
-            )
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| format!("创建 redeem_codes_v2 失败: {e}"))?;
-            sqlx::query(
-                r#"
-                INSERT INTO redeem_codes_v2
-                    (id, code, coin_type, amount, reward_kind, reward_payload, template_id, max_uses, used_count, per_account_once, note, enabled, expires_at, created_at)
-                SELECT id, code, coin_type, amount, 'coin', '', NULL, max_uses, used_count, per_account_once, note, enabled, expires_at, created_at
-                FROM redeem_codes;
-                "#,
-            )
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| format!("迁移 redeem_codes 数据失败: {e}"))?;
-            sqlx::query("DROP TABLE redeem_codes")
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| format!("替换旧 redeem_codes 表失败: {e}"))?;
-            sqlx::query("ALTER TABLE redeem_codes_v2 RENAME TO redeem_codes")
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| format!("重命名 redeem_codes_v2 失败: {e}"))?;
-            tx.commit()
-                .await
-                .map_err(|e| format!("提交 redeem_codes 迁移失败: {e}"))?;
-            sqlx::query("PRAGMA foreign_keys = ON")
-                .execute(&self.pool)
+                .map_err(|e| format!("获取 SQLite 迁移连接失败: {e}"))?;
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *conn)
                 .await
                 .map_err(|e| e.to_string())?;
+            let mig_res: Result<(), String> = async {
+                sqlx::query("BEGIN IMMEDIATE")
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| format!("开启 redeem_codes 迁移事务失败: {e}"))?;
+                let steps: Result<(), String> = async {
+                    sqlx::query(
+                        r#"
+                        CREATE TABLE redeem_codes_v2 (
+                            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                            code             TEXT    NOT NULL UNIQUE,
+                            coin_type        TEXT    NOT NULL DEFAULT 'WCoinC',
+                            amount           INTEGER NOT NULL DEFAULT 0 CHECK (amount >= 0),
+                            reward_kind      TEXT    NOT NULL DEFAULT 'coin',
+                            reward_payload   TEXT    NOT NULL DEFAULT '',
+                            template_id      INTEGER,
+                            max_uses         INTEGER NOT NULL DEFAULT 1 CHECK (max_uses > 0),
+                            used_count       INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
+                            per_account_once INTEGER NOT NULL DEFAULT 1 CHECK (per_account_once IN (0, 1)),
+                            note             TEXT    NOT NULL DEFAULT '',
+                            enabled          INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+                            expires_at       TEXT,
+                            created_at       TEXT    NOT NULL
+                        );
+                        "#,
+                    )
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| format!("创建 redeem_codes_v2 失败: {e}"))?;
+                    sqlx::query(
+                        r#"
+                        INSERT INTO redeem_codes_v2
+                            (id, code, coin_type, amount, reward_kind, reward_payload, template_id, max_uses, used_count, per_account_once, note, enabled, expires_at, created_at)
+                        SELECT id, code, coin_type, amount, 'coin', '', NULL, max_uses, used_count, per_account_once, note, enabled, expires_at, created_at
+                        FROM redeem_codes;
+                        "#,
+                    )
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| format!("迁移 redeem_codes 数据失败: {e}"))?;
+                    sqlx::query("DROP TABLE redeem_codes")
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(|e| format!("替换旧 redeem_codes 表失败: {e}"))?;
+                    sqlx::query("ALTER TABLE redeem_codes_v2 RENAME TO redeem_codes")
+                        .execute(&mut *conn)
+                        .await
+                        .map_err(|e| format!("重命名 redeem_codes_v2 失败: {e}"))?;
+                    Ok(())
+                }
+                .await;
+                if let Err(err) = steps {
+                    let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+                    return Err(err);
+                }
+                sqlx::query("COMMIT")
+                    .execute(&mut *conn)
+                    .await
+                    .map_err(|e| format!("提交 redeem_codes 迁移失败: {e}"))?;
+                Ok(())
+            }
+            .await;
+            let _ = sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut *conn)
+                .await;
+            mig_res?;
         }
 
         sqlx::query(
@@ -889,6 +907,12 @@ impl Db {
             let _ = tx.rollback().await;
             return Err(RedeemReserveError::Disabled);
         }
+        if !code_row.reward_kind.eq_ignore_ascii_case("coin") {
+            let _ = tx.rollback().await;
+            return Err(RedeemReserveError::Db(
+                "该兑换码为游戏内道具/金币组合礼包，请前往「兑换码中心」预览物品并选择发放目标后兑换。".to_string(),
+            ));
+        }
 
         let now = Utc::now();
         let now_str = now.to_rfc3339();
@@ -1237,6 +1261,21 @@ impl Db {
             .map_err(|e| e.to_string())
     }
 
+    pub async fn list_logs_for_player_since(
+        &self,
+        login_name: &str,
+        since_rfc3339: &str,
+    ) -> Result<Vec<RedeemLogRow>, String> {
+        sqlx::query_as(
+            "SELECT * FROM redeem_logs WHERE lower(login_name) = lower(?) AND created_at >= ? ORDER BY id DESC LIMIT 2000",
+        )
+        .bind(login_name)
+        .bind(since_rfc3339)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())
+    }
+
     pub async fn list_logs_filtered(&self, search: &str, status: &str, limit: i64) -> Result<Vec<RedeemLogRow>, String> {
         let mut qb = QueryBuilder::<Sqlite>::new("SELECT * FROM redeem_logs WHERE 1=1");
         let kw = search.trim();
@@ -1367,17 +1406,34 @@ impl Db {
             .collect()
     }
 
-    pub async fn export_codes_csv(&self, filter: &CodeFilter<'_>) -> Result<String, String> {
+    pub async fn export_codes_csv(
+        &self,
+        filter: &CodeFilter<'_>,
+        catalog: &crate::catalog::OpenMuCatalog,
+        overrides: &HashMap<(String, String), String>,
+    ) -> Result<String, String> {
         let rows = self.list_codes_filtered(filter, 10_000).await?;
-        let mut out = String::from("\u{FEFF}兑换码,币种,金额,已用/上限,每人限兑一次,启用,过期时间,备注,创建时间\n");
+        let mut out = String::from("\u{FEFF}兑换码,类型/币种,金额,奖励明细（中文）,已用/上限,每人限兑一次,启用,过期时间,备注,创建时间\n");
         for r in rows {
-            let note = r.note.replace('"', "\"\"");
+            let reward_zh = crate::redeem::parse_code_rewards(&r)
+                .map(|e| crate::redeem::summarize_rewards_zh(&e, catalog, overrides))
+                .unwrap_or_else(|_| format!("{} {}", r.amount, r.coin_type));
             let exp = r.expires_at.unwrap_or_else(|| "永不过期".to_string());
             let once = if r.per_account_once == 1 { "是" } else { "否" };
             let enabled = if r.enabled == 1 { "是" } else { "否" };
             out.push_str(&format!(
-                "{},{},{},{}/{},{},{},{},\"{}\",{}\n",
-                r.code, r.coin_type, r.amount, r.used_count, r.max_uses, once, enabled, exp, note, r.created_at
+                "{},{},{},{},{}/{},{},{},{},{},{}\n",
+                csv_escape_cell(&r.code),
+                csv_escape_cell(&r.coin_type),
+                r.amount,
+                csv_escape_cell(&reward_zh),
+                r.used_count,
+                r.max_uses,
+                once,
+                enabled,
+                csv_escape_cell(&exp),
+                csv_escape_cell(&r.note),
+                csv_escape_cell(&r.created_at)
             ));
         }
         Ok(out)
@@ -1392,12 +1448,19 @@ impl Db {
         let rows = self.list_logs_filtered(search, status, 10_000).await?;
         let mut out = String::from("\u{FEFF}时间,兑换码,账号,币种/类型,数量,奖励明细,发放目标,状态,流水号,错误信息\n");
         for l in rows {
-            let err = l.error_message.unwrap_or_default().replace('"', "\"\"");
-            let summary = l.reward_summary.replace('"', "\"\"");
-            let target = l.delivery_target.replace('"', "\"\"");
+            let err = l.error_message.unwrap_or_default();
             out.push_str(&format!(
-                "{},{},{},{},{},\"{}\",\"{}\",{},{},\"{}\"\n",
-                l.created_at, l.code_text, l.login_name, l.coin_type, l.amount, summary, target, l.status, l.reference, err
+                "{},{},{},{},{},{},{},{},{},{}\n",
+                csv_escape_cell(&l.created_at),
+                csv_escape_cell(&l.code_text),
+                csv_escape_cell(&l.login_name),
+                csv_escape_cell(&l.coin_type),
+                l.amount,
+                csv_escape_cell(&l.reward_summary),
+                csv_escape_cell(&l.delivery_target),
+                csv_escape_cell(&l.status),
+                csv_escape_cell(&l.reference),
+                csv_escape_cell(&err)
             ));
         }
         Ok(out)
@@ -1519,6 +1582,12 @@ impl Db {
             let _ = tx.rollback().await;
             return Err(RedeemReserveError::Disabled);
         }
+        if !code_row.reward_kind.eq_ignore_ascii_case("coin") {
+            let _ = tx.rollback().await;
+            return Err(RedeemReserveError::Db(
+                "该兑换码为游戏内道具/金币组合礼包，请前往「兑换码中心」预览物品并选择发放目标后兑换。".to_string(),
+            ));
+        }
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         if let Some(ref exp) = code_row.expires_at {
@@ -1631,6 +1700,8 @@ impl Db {
         summary: &str,
         payload_json: &str,
         delivery_target: &str,
+        items_delivered: bool,
+        coin_progress_json: &str,
         reference: &str,
         status: &str,
         err: Option<&str>,
@@ -1640,13 +1711,49 @@ impl Db {
             r#"
             INSERT INTO redeem_logs
                 (code_id, code_text, login_name, coin_type, amount, reward_summary, reward_payload, delivery_target, items_delivered, coin_progress_json, reference, grant_id, status, error_message, created_at, updated_at)
-            VALUES (NULL, '[GM直发道具]', ?, 'Bundle', 0, ?, ?, ?, 1, '', ?, NULL, ?, ?, ?, ?)
+            VALUES (NULL, '[GM直发道具]', ?, 'Bundle', 0, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)
             "#,
         )
         .bind(login_name)
         .bind(summary)
         .bind(payload_json)
         .bind(delivery_target)
+        .bind(if items_delivered { 1i64 } else { 0i64 })
+        .bind(coin_progress_json)
+        .bind(reference)
+        .bind(status)
+        .bind(err)
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_fee_refund_log(
+        &self,
+        login_name: &str,
+        coin_type: &str,
+        amount: i32,
+        reference: &str,
+        status: &str,
+        err: Option<&str>,
+    ) -> Result<(), String> {
+        let now_str = Utc::now().to_rfc3339();
+        let summary = format!("自助操作失败退款 +{} {}", amount, coin_type);
+        sqlx::query(
+            r#"
+            INSERT INTO redeem_logs
+                (code_id, code_text, login_name, coin_type, amount, reward_summary, reward_payload, delivery_target, items_delivered, coin_progress_json, reference, grant_id, status, error_message, created_at, updated_at)
+            VALUES (NULL, '[自助服务退款]', ?, ?, ?, ?, '', '商城账号', 1, '', ?, NULL, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(login_name)
+        .bind(coin_type)
+        .bind(amount as i64)
+        .bind(&summary)
         .bind(reference)
         .bind(status)
         .bind(err)
@@ -1901,6 +2008,18 @@ impl Db {
     }
 
     // --- 玩家自助操作日志与北京时间每日次数配额 ---
+    fn today_beijing_start_utc_rfc3339() -> String {
+        let bj = beijing_offset();
+        let today_bj = Utc::now().with_timezone(&bj).date_naive();
+        let start_bj = today_bj
+            .and_hms_opt(0, 0, 0)
+            .expect("midnight")
+            .and_local_timezone(bj)
+            .single()
+            .expect("fixed offset unambiguous");
+        start_bj.with_timezone(&Utc).to_rfc3339()
+    }
+
     pub async fn count_today_player_actions(
         &self,
         login_name: &str,
@@ -1910,26 +2029,108 @@ impl Db {
         if action_types.is_empty() {
             return Ok(0);
         }
-        let today_bj = Utc::now().with_timezone(&beijing_offset()).date_naive();
-        let rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT action_type, created_at FROM player_action_logs WHERE lower(login_name) = lower(?) AND character_id = ? ORDER BY id DESC LIMIT 200",
+        let start_utc = Self::today_beijing_start_utc_rfc3339();
+        let mut qb = QueryBuilder::<Sqlite>::new(
+            "SELECT COUNT(*) FROM player_action_logs WHERE lower(login_name) = lower(",
+        );
+        qb.push_bind(login_name);
+        qb.push(") AND character_id = ");
+        qb.push_bind(character_id);
+        qb.push(" AND created_at >= ");
+        qb.push_bind(start_utc);
+        qb.push(" AND action_type IN (");
+        let mut sep = qb.separated(", ");
+        for t in action_types {
+            sep.push_bind(*t);
+        }
+        sep.push_unseparated(")");
+        let (cnt,): (i64,) = qb
+            .build_query_as()
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(cnt)
+    }
+
+    /// 原子校验并预占北京时间当日自助操作配额（防并发双发绕过上限）；失败时调用 `rollback_player_action` 释放
+    pub async fn reserve_daily_player_action(
+        &self,
+        login_name: &str,
+        character_id: &str,
+        action_type: &str,
+        shared_action_types: &[&str],
+        daily_limit: i32,
+        detail: &str,
+    ) -> Result<i64, String> {
+        let start_utc = Self::today_beijing_start_utc_rfc3339();
+        let now_str = Utc::now().to_rfc3339();
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+
+        if daily_limit > 0 && !shared_action_types.is_empty() {
+            let mut qb = QueryBuilder::<Sqlite>::new(
+                "SELECT COUNT(*) FROM player_action_logs WHERE lower(login_name) = lower(",
+            );
+            qb.push_bind(login_name);
+            qb.push(") AND character_id = ");
+            qb.push_bind(character_id);
+            qb.push(" AND created_at >= ");
+            qb.push_bind(&start_utc);
+            qb.push(" AND action_type IN (");
+            let mut sep = qb.separated(", ");
+            for t in shared_action_types {
+                sep.push_bind(*t);
+            }
+            sep.push_unseparated(")");
+            let (cnt,): (i64,) = qb
+                .build_query_as()
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|e| e.to_string())?;
+            if cnt >= daily_limit as i64 {
+                let _ = tx.rollback().await;
+                return Err(format!(
+                    "今日洗点/切换预设次数已达上限（{daily_limit} 次/天，北京时间 00:00 重置）。"
+                ));
+            }
+        }
+
+        let res = sqlx::query(
+            "INSERT INTO player_action_logs (login_name, character_id, action_type, detail, created_at) VALUES (?, ?, ?, ?, ?)",
         )
         .bind(login_name)
         .bind(character_id)
-        .fetch_all(&self.pool)
+        .bind(action_type)
+        .bind(detail)
+        .bind(&now_str)
+        .execute(&mut *tx)
         .await
         .map_err(|e| e.to_string())?;
+        let id = res.last_insert_rowid();
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(id)
+    }
 
-        let cnt = rows
-            .into_iter()
-            .filter(|(act, ts)| {
-                action_types.contains(&act.as_str())
-                    && chrono::DateTime::parse_from_rfc3339(ts)
-                        .map(|dt| dt.with_timezone(&beijing_offset()).date_naive() == today_bj)
-                        .unwrap_or(false)
-            })
-            .count() as i64;
-        Ok(cnt)
+    pub async fn rollback_player_action(&self, id: i64) -> Result<(), String> {
+        sqlx::query("DELETE FROM player_action_logs WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn update_player_action_detail(&self, id: i64, detail: &str) -> Result<(), String> {
+        sqlx::query("UPDATE player_action_logs SET detail = ? WHERE id = ?")
+            .bind(detail)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     pub async fn log_player_action(
@@ -2019,6 +2220,17 @@ impl Db {
             .map_err(|e| e.to_string())?;
         Ok(res.rows_affected())
     }
+}
+
+/// CSV 单元格转义并中和公式注入（防 Excel/Calc 执行 `= + - @ \t \r` 开头的恶意公式）
+pub fn csv_escape_cell(raw: &str) -> String {
+    let trimmed_start = raw.trim_start_matches(' ');
+    let neutralized = match trimmed_start.chars().next() {
+        Some('=' | '+' | '-' | '@' | '\t' | '\r') => format!("'{raw}"),
+        _ => raw.to_string(),
+    };
+    let escaped = neutralized.replace('"', "\"\"");
+    format!("\"{escaped}\"")
 }
 
 #[cfg(test)]
@@ -2256,5 +2468,38 @@ mod tests {
         assert_eq!(db.insert_character_snapshots(&[snap]).await.unwrap(), 1);
         let since = (Utc::now() - chrono::Duration::days(1)).to_rfc3339();
         assert_eq!(db.list_character_snapshots_since("char-uuid-1", &since).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn daily_quota_atomic_reservation_and_csv_formula_neutralization() {
+        let db = Db::open_in_memory().await.unwrap();
+        let id1 = db
+            .reserve_daily_player_action("hero", "c1", "stat_reset", &["stat_reset", "preset_apply"], 2, "1")
+            .await
+            .unwrap();
+        let _id2 = db
+            .reserve_daily_player_action("hero", "c1", "preset_apply", &["stat_reset", "preset_apply"], 2, "2")
+            .await
+            .unwrap();
+        // 3rd attempt must be blocked even after >200 other actions
+        for _ in 0..205 {
+            db.log_player_action("hero", "c1", "batch_add", "spam").await.unwrap();
+        }
+        assert!(db
+            .reserve_daily_player_action("hero", "c1", "stat_reset", &["stat_reset", "preset_apply"], 2, "3")
+            .await
+            .is_err());
+        // Rollback frees slot
+        db.rollback_player_action(id1).await.unwrap();
+        assert!(db
+            .reserve_daily_player_action("hero", "c1", "stat_reset", &["stat_reset", "preset_apply"], 2, "3-ok")
+            .await
+            .is_ok());
+
+        // CSV formula injection neutralization
+        assert_eq!(csv_escape_cell("=CMD()"), "\"'=CMD()\"");
+        assert_eq!(csv_escape_cell("+1+1"), "\"'+1+1\"");
+        assert_eq!(csv_escape_cell("@SUM(A1)"), "\"'@SUM(A1)\"");
+        assert_eq!(csv_escape_cell("普通文本\"含引号\""), "\"普通文本\"\"含引号\"\"\"");
     }
 }

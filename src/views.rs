@@ -1251,12 +1251,17 @@ pub fn character_page(
                         let _ = write!(
                             opts_html,
                             "<li>{}{}{}</li>",
-                            esc(&option_type_zh(&opt.kind)),
+                            esc(&option_type_zh_with(&opt.kind, overrides)),
                             if attr_zh.is_empty() { String::new() } else { format!(" · {}", esc(&attr_zh)) },
                             esc(&val)
                         );
                     }
-                    let item_zh = item_name_zh(None, None, &it.name, overrides);
+                    let item_zh = item_name_zh(
+                        Some(it.group as i16),
+                        Some(it.number as i16),
+                        &it.name,
+                        overrides,
+                    );
                     let _ = write!(
                         body,
                         r#"<div class="{cls}"><div class="item-slot">{}</div><div class="item-name">{}{lv}</div><div>{tags}</div>{}</div>"#,
@@ -1442,13 +1447,17 @@ pub fn admin_overview_page(
     } else {
         body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="ov-logs-cap" class="table-wrapper"><table><caption id="ov-logs-cap">最近 8 条兑换与发放记录</caption><thead><tr><th>账号</th><th>币种 / 数量</th><th>状态</th><th>时间</th></tr></thead><tbody>"#);
         for l in recent_logs.iter().take(8) {
-            let sign = if l.amount >= 0 { "+" } else { "" };
+            let reward_txt = if !l.reward_summary.trim().is_empty() {
+                l.reward_summary.clone()
+            } else {
+                let sign = if l.amount >= 0 { "+" } else { "" };
+                format!("{} {sign}{}", coin_type_short(&l.coin_type), format_number(l.amount))
+            };
             let _ = write!(
                 body,
-                r#"<tr><th>{}</th><td data-label="资产" class="mono">{} {sign}{}</td><td data-label="状态">{}</td><td data-label="时间" class="mono">{}</td></tr>"#,
+                r#"<tr><th>{}</th><td data-label="资产">{}</td><td data-label="状态">{}</td><td data-label="时间" class="mono">{}</td></tr>"#,
                 esc(&l.login_name),
-                esc(coin_type_short(&l.coin_type)),
-                format_number(l.amount),
+                esc(&reward_txt),
                 status_badge_html(&l.status),
                 esc(&format_utc_to_beijing(&l.created_at))
             );
@@ -3308,5 +3317,40 @@ mod tests {
         assert!(html.contains("赤色要塞"), "missing Chinese translation for ChaosCastle");
         assert!(!html.contains("BloodCastleStartPlugIn"), "leaked raw plugin name");
         assert!(!html.contains("ChaosCastleStartPlugIn"), "leaked raw plugin name");
+    }
+
+    #[test]
+    fn character_page_translates_items_by_group_and_number() {
+        let settings = test_settings();
+        let ctx = LayoutCtx {
+            settings: &settings,
+            active: "ranking",
+            player_login: None,
+            player_csrf: None,
+            title: "角色档案",
+        };
+        let ch = WebsiteCharacter {
+            name: "Hero".to_string(),
+            class_name: "Blade Master".to_string(),
+            level: 400,
+            master_level: 0,
+            resets: 0,
+            guild_name: None,
+            equipped_items: vec![WebsiteItem {
+                slot: 0,
+                group: 0,
+                number: 19,
+                name: "Divine Sword of Archangel".to_string(),
+                level: 13,
+                is_excellent: true,
+                is_ancient: false,
+                ancient_set_name: None,
+                has_skill: true,
+                sockets: 0,
+                options: vec![],
+            }],
+        };
+        let html = character_page(&ctx, "Hero", Ok(Some(&ch)), &HashMap::new());
+        assert!(html.contains("大天使之剑"), "expected Chinese item via (0,19), got html");
     }
 }

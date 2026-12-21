@@ -237,7 +237,7 @@ pub fn character_workbench_page(
     <div class="stat-card">
       <div class="label">周期兑换码与福利</div>
       <div class="value">{} 笔</div>
-      <div class="sub">WCoinC +{} · WCoinP +{} · 哥布林 +{}</div>
+      <div class="sub">WCoinC +{} · WCoinP +{} · 哥布林 +{} · Zen +{} · 道具 {} 件</div>
     </div>
     <div class="stat-card">
       <div class="label">当前资产快照</div>
@@ -257,6 +257,8 @@ pub fn character_workbench_page(
         format_number(earnings.redeem_wc_c),
         format_number(earnings.redeem_wc_p),
         format_number(earnings.redeem_gp),
+        format_number(earnings.redeem_zen),
+        earnings.redeem_items_count,
         format_number(ch.inventory_money as i64),
         format_number(ch.vault_money as i64),
         format_number(ch.stats.level_up_points as i64)
@@ -878,6 +880,8 @@ mod tests {
             redeem_wc_c: 500,
             redeem_wc_p: 0,
             redeem_gp: 100,
+            redeem_zen: 0,
+            redeem_items_count: 0,
             minigames: vec![],
             daily_buckets: vec![DailyEarningsBucket {
                 label: "06/07".to_string(),

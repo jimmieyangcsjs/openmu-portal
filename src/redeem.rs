@@ -122,6 +122,7 @@ pub struct BatchPreviewResponse {
     pub message: Option<String>,
     pub items: Vec<PreviewCodeItem>,
     pub duplicate_codes: Vec<String>,
+    pub truncated_count: usize,
     pub valid_count: usize,
     pub needs_delivery_target: bool,
     pub vault_allowed: bool,
@@ -160,12 +161,12 @@ pub struct RedeemDeps<'a> {
     pub catalog: &'a OpenMuCatalog,
 }
 
-/// 将用户输入的单条/批量兑换码按换行、中英文逗号、分号、空格拆分、去重并转为大写，限制上限。
-pub fn parse_batch_codes(raw: &str, max_count: usize) -> (Vec<String>, Vec<String>) {
+pub fn parse_batch_codes_with_truncation(raw: &str, max_count: usize) -> (Vec<String>, Vec<String>, usize) {
     let mut seen = HashSet::new();
     let mut dup_seen = HashSet::new();
     let mut unique = Vec::new();
     let mut duplicates = Vec::new();
+    let mut truncated = 0usize;
 
     for token in raw.split(|c: char| {
         c == '\n'
@@ -189,32 +190,54 @@ pub fn parse_batch_codes(raw: &str, max_count: usize) -> (Vec<String>, Vec<Strin
         }
         if unique.len() < max_count {
             unique.push(code);
+        } else {
+            truncated += 1;
         }
     }
 
-    (unique, duplicates)
+    (unique, duplicates, truncated)
+}
+
+/// 将用户输入的单条/批量兑换码按换行、中英文逗号、分号、空格拆分、去重并转为大写，限制上限。
+pub fn parse_batch_codes(raw: &str, max_count: usize) -> (Vec<String>, Vec<String>) {
+    let (u, d, _) = parse_batch_codes_with_truncation(raw, max_count);
+    (u, d)
 }
 
 pub fn parse_code_rewards(row: &RedeemCodeRow) -> Result<Vec<RewardEntry>, String> {
-    if row.reward_kind.eq_ignore_ascii_case("coin") || row.reward_payload.trim().is_empty() {
+    if row.reward_kind.eq_ignore_ascii_case("coin") {
         return Ok(vec![RewardEntry::Coin {
             coin_type: row.coin_type.clone(),
             amount: row.amount as i32,
         }]);
     }
-    serde_json::from_str::<Vec<RewardEntry>>(&row.reward_payload)
-        .map_err(|e| format!("解析兑换码奖励内容失败：{e}"))
+    if row.reward_payload.trim().is_empty() {
+        return Err("兑换码礼包内容为空或已损坏，无法发放。".to_string());
+    }
+    let parsed = serde_json::from_str::<Vec<RewardEntry>>(&row.reward_payload)
+        .map_err(|e| format!("解析兑换码奖励内容失败：{e}"))?;
+    if parsed.is_empty() {
+        return Err("兑换码礼包内容为空，无法发放。".to_string());
+    }
+    Ok(parsed)
 }
 
 pub fn parse_log_rewards(log: &RedeemLogRow) -> Result<Vec<RewardEntry>, String> {
     if log.reward_payload.trim().is_empty() {
-        return Ok(vec![RewardEntry::Coin {
-            coin_type: log.coin_type.clone(),
-            amount: log.amount as i32,
-        }]);
+        if matches!(log.coin_type.as_str(), "WCoinC" | "WCoinP" | "GoblinPoints") && log.amount != 0 {
+            return Ok(vec![RewardEntry::Coin {
+                coin_type: log.coin_type.clone(),
+                amount: log.amount as i32,
+            }]);
+        }
+        return Err("该记录缺少礼包奖励明细，无法安全自动补发，请人工核对。".to_string());
     }
-    serde_json::from_str::<Vec<RewardEntry>>(&log.reward_payload)
-        .map_err(|e| format!("解析兑换记录奖励内容失败：{e}"))
+    let parsed = serde_json::from_str::<Vec<RewardEntry>>(&log.reward_payload)
+        .map_err(|e| format!("解析兑换记录奖励内容失败：{e}"))?;
+    if parsed.is_empty() {
+        return Err("该记录的礼包奖励明细为空，无法自动补发。".to_string());
+    }
+    Ok(parsed)
 }
 
 pub fn validate_reward_entries(
@@ -228,6 +251,7 @@ pub fn validate_reward_entries(
         return Err("单个兑换码最多包含 24 条奖励项。".to_string());
     }
     let mut total_items: usize = 0;
+    let mut total_zen: i64 = 0;
     for entry in entries {
         match entry {
             RewardEntry::Coin { coin_type, amount } => {
@@ -242,6 +266,10 @@ pub fn validate_reward_entries(
                 if *amount <= 0 || *amount > 2_000_000_000 {
                     return Err("金币 (Zen) 数量必须在 1 ~ 2,000,000,000 之间。".to_string());
                 }
+                total_zen = total_zen.saturating_add(*amount as i64);
+                if total_zen > 2_000_000_000 {
+                    return Err("单个礼包内金币 (Zen) 总额不能超过 2,000,000,000 上限。".to_string());
+                }
             }
             RewardEntry::Item {
                 definition_id,
@@ -249,6 +277,8 @@ pub fn validate_reward_entries(
                 level,
                 option_level,
                 socket_count,
+                excellent_option_ids,
+                harmony_option_id,
                 ..
             } => {
                 let qty = (*quantity).max(1) as usize;
@@ -261,24 +291,45 @@ pub fn validate_reward_entries(
                 }
                 let def_id = Uuid::parse_str(definition_id)
                     .map_err(|_| format!("道具定义 ID 格式无效：{definition_id}"))?;
-                if !catalog.items.is_empty() {
-                    let Some(def) = catalog.get_item(def_id) else {
-                        return Err(format!("服务端道具目录中未找到道具 ID：{definition_id}"));
+                if catalog.items.is_empty() {
+                    return Err("尚未同步 OpenMU 服务端道具目录，请先在「道具目录与汉化」页点击同步。".to_string());
+                }
+                let Some(def) = catalog.get_item(def_id) else {
+                    return Err(format!("服务端道具目录中未找到道具 ID：{definition_id}"));
+                };
+                if *level > def.max_item_level {
+                    return Err(format!(
+                        "道具强化等级 +{} 超过服务端允许上限 +{}。",
+                        level, def.max_item_level
+                    ));
+                }
+                if *option_level > 7 {
+                    return Err("追加等级不能超过 7 (+28)。".to_string());
+                }
+                if *socket_count > def.max_sockets {
+                    return Err(format!(
+                        "镶嵌孔数 {} 超过该装备允许上限 {}。",
+                        socket_count, def.max_sockets
+                    ));
+                }
+                for exc_str in excellent_option_ids {
+                    let eid = Uuid::parse_str(exc_str)
+                        .map_err(|_| format!("无效的卓越词条 ID：{exc_str}"))?;
+                    let Some(opt) = catalog.options_by_id.get(&eid) else {
+                        return Err(format!("未找到卓越词条 ID：{exc_str}"));
                     };
-                    if *level > def.max_item_level {
-                        return Err(format!(
-                            "道具强化等级 +{} 超过服务端允许上限 +{}。",
-                            level, def.max_item_level
-                        ));
+                    if !def.option_def_ids.contains(&opt.option_def_id) {
+                        return Err(format!("所选卓越词条不适用于该物品（{}）。", def.raw_name));
                     }
-                    if *option_level > 7 {
-                        return Err("追加等级不能超过 7 (+28)。".to_string());
-                    }
-                    if *socket_count > def.max_sockets {
-                        return Err(format!(
-                            "镶嵌孔数 {} 超过该装备允许上限 {}。",
-                            socket_count, def.max_sockets
-                        ));
+                }
+                if let Some(ref h_str) = harmony_option_id {
+                    let hid = Uuid::parse_str(h_str)
+                        .map_err(|_| format!("无效的再生词条 ID：{h_str}"))?;
+                    let Some(opt) = catalog.options_by_id.get(&hid) else {
+                        return Err(format!("未找到再生词条 ID：{h_str}"));
+                    };
+                    if !def.option_def_ids.contains(&opt.option_def_id) {
+                        return Err(format!("所选再生词条不适用于该物品（{}）。", def.raw_name));
                     }
                 }
             }
@@ -480,7 +531,26 @@ pub fn classify_code_preview(
         };
     };
 
-    let entries = parse_code_rewards(row).unwrap_or_default();
+    let entries = match parse_code_rewards(row) {
+        Ok(e) => e,
+        Err(err) => {
+            return PreviewCodeItem {
+                code: row.code.clone(),
+                status: "error".to_string(),
+                status_label_zh: "配置异常".to_string(),
+                message: err,
+                note: row.note.clone(),
+                already_used_at_bj: inspect.already_used_at.as_deref().map(format_utc_to_beijing),
+                expires_at_bj: row.expires_at.as_deref().map(format_utc_to_beijing),
+                remaining_uses: (row.max_uses - row.used_count).max(0),
+                rewards: vec![],
+                summary_zh: String::new(),
+                needs_pg_delivery: false,
+                vault_allowed: true,
+                vault_block_reason: None,
+            };
+        }
+    };
     let rewards: Vec<PreviewRewardLine> = entries
         .iter()
         .map(|e| describe_reward_line(e, catalog, overrides))
@@ -785,13 +855,15 @@ pub async fn preview_batch_codes(
     login_name: &str,
     raw_input: &str,
 ) -> BatchPreviewResponse {
-    let (codes, duplicate_codes) = parse_batch_codes(raw_input, MAX_BATCH_CODES);
+    let (codes, duplicate_codes, truncated_count) =
+        parse_batch_codes_with_truncation(raw_input, MAX_BATCH_CODES);
     if codes.is_empty() {
         return BatchPreviewResponse {
             ok: false,
             message: Some("请先输入至少 1 个兑换码。".to_string()),
             items: vec![],
             duplicate_codes,
+            truncated_count,
             valid_count: 0,
             needs_delivery_target: false,
             vault_allowed: true,
@@ -895,6 +967,7 @@ pub async fn preview_batch_codes(
         message: None,
         items,
         duplicate_codes,
+        truncated_count,
         valid_count,
         needs_delivery_target,
         vault_allowed,
@@ -1063,8 +1136,15 @@ pub async fn confirm_batch_codes(
                     };
                 }
                 Ok(false) => {}
-                Err(_) => {
-                    // Operator API 临时不可达时不误杀，但提示玩家留意离线
+                Err(e) => {
+                    return BatchConfirmResponse {
+                        ok: false,
+                        message: format!("无法确认游戏账号离线状态（OpenMU 运维接口通信异常：{e}），为防仓库/背包回档已中止兑换（本次未消耗任何兑换码）。"),
+                        succeeded_count: 0,
+                        failed_count: prepared.len() + results.len(),
+                        uncertain_count: 0,
+                        results,
+                    };
                 }
             }
         }
@@ -1161,7 +1241,20 @@ pub async fn confirm_batch_codes(
             {
                 Ok(_) => {
                     items_ok = true;
-                    let _ = deps.db.mark_redeem_items_delivered(resv.log_id).await;
+                    if let Err(db_err) = deps.db.mark_redeem_items_delivered(resv.log_id).await {
+                        let msg = format!("游戏内道具已写入，但记录状态保存失败（请勿重试以免重复发道具）：{db_err}");
+                        let _ = deps.db.mark_redeem_uncertain(resv.log_id, &msg).await;
+                        uncertain_count += 1;
+                        results.push(ConfirmCodeResult {
+                            code: item.code,
+                            ok: false,
+                            status: "uncertain".to_string(),
+                            message: msg,
+                            summary_zh: item.summary_zh,
+                            delivery_target: code_target_display,
+                        });
+                        continue;
+                    }
                 }
                 Err(err) => {
                     let _ = deps
@@ -1231,7 +1324,12 @@ pub async fn confirm_batch_codes(
                 }
             }
             if let Ok(json) = serde_json::to_string(&coin_progress) {
-                let _ = deps.db.update_redeem_coin_progress(resv.log_id, &json).await;
+                if let Err(db_err) = deps.db.update_redeem_coin_progress(resv.log_id, &json).await {
+                    any_uncertain = true;
+                    if first_error.is_none() {
+                        first_error = Some(format!("写入发币进度失败：{db_err}"));
+                    }
+                }
             }
         }
 
@@ -1321,8 +1419,16 @@ pub async fn retry_redeem_log_idempotent(
             .ok_or_else(|| "未配置 OPENMU_PG_URL，无法补发游戏内道具/金币。".to_string())?;
         let target = parse_delivery_target_tag(&log.delivery_target)
             .unwrap_or(DeliveryTarget::Vault);
-        if deps.openmu.has_operator_key() && deps.openmu.is_account_online(&log.login_name).await.unwrap_or(false) {
-            return Err("目标玩家当前在线，请先踢下线或待其离线后再补发游戏内道具。".to_string());
+        if deps.openmu.has_operator_key() {
+            match deps.openmu.is_account_online(&log.login_name).await {
+                Ok(true) => {
+                    return Err("目标玩家当前在线，请先踢下线或待其离线后再补发游戏内道具。".to_string());
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    return Err(format!("无法确认玩家离线状态（Operator 接口异常：{e}），为防回档已中止补发。"));
+                }
+            }
         }
         let (zen, specs) = build_pg_item_specs(&entries, deps.catalog, &overrides)?;
         pg.deliver_bundle_pg(
@@ -1752,5 +1858,51 @@ mod tests {
         assert!(summary.contains("500,000 Zen"), "summary={summary}");
         assert!(summary.contains("祝福宝石"), "summary={summary}");
         assert!(summary.contains("×5"), "summary={summary}");
+    }
+
+    #[test]
+    fn empty_or_corrupt_bundle_payload_is_rejected_and_marked_error_in_preview() {
+        let (cat, _, _) = sample_catalog();
+        let overrides = HashMap::new();
+        let now = Utc::now();
+
+        let empty_bundle = make_code_row("BAD-EMPTY", 1, 0, 10, 1, None, "bundle", "");
+        assert!(parse_code_rewards(&empty_bundle).is_err());
+
+        let preview = classify_code_preview(
+            "BAD-EMPTY",
+            &CodeInspectResult {
+                code: Some(empty_bundle),
+                already_used_at: None,
+            },
+            &cat,
+            &overrides,
+            now,
+        );
+        assert_eq!(preview.status, "error");
+    }
+
+    #[test]
+    fn parse_log_rewards_rejects_empty_bundle_payload_instead_of_faking_zero_coin() {
+        let log = RedeemLogRow {
+            id: 1,
+            code_id: Some(1),
+            code_text: "B-1".to_string(),
+            login_name: "hero".to_string(),
+            coin_type: "Bundle".to_string(),
+            amount: 0,
+            reward_summary: String::new(),
+            reward_payload: String::new(),
+            delivery_target: "公共仓库".to_string(),
+            items_delivered: 0,
+            coin_progress_json: String::new(),
+            reference: "r1".to_string(),
+            grant_id: None,
+            status: "uncertain".to_string(),
+            error_message: None,
+            created_at: "2026-06-01T00:00:00Z".to_string(),
+            updated_at: "2026-06-01T00:00:00Z".to_string(),
+        };
+        assert!(parse_log_rewards(&log).is_err());
     }
 }

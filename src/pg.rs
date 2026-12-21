@@ -1079,7 +1079,7 @@ impl OpenMuPg {
         )
         .fetch_all(&self.pool)
         .await
-        .unwrap_or_default();
+        .map_err(|e| format!("读取物品选项关联失败：{e}"))?;
         let mut opt_defs_by_item: HashMap<Uuid, Vec<Uuid>> = HashMap::new();
         for (item_id, opt_def_id) in item_opt_links {
             opt_defs_by_item.entry(item_id).or_default().push(opt_def_id);
@@ -1118,7 +1118,7 @@ impl OpenMuPg {
         )
         .fetch_all(&self.pool)
         .await
-        .unwrap_or_default();
+        .map_err(|e| format!("读取 OpenMU 道具词条目录失败：{e}"))?;
 
         for ro in raw_opts {
             let (Some(def_id), Some(type_id)) = (ro.option_def_id, ro.option_type_id) else {
@@ -1170,7 +1170,7 @@ impl OpenMuPg {
         )
         .fetch_all(&self.pool)
         .await
-        .unwrap_or_default();
+        .map_err(|e| format!("读取 OpenMU 远古套装目录失败：{e}"))?;
         let mut sets_by_item: HashMap<Uuid, Vec<CatalogAncientSetItem>> = HashMap::new();
         for rs in raw_sets {
             if let (Some(item_id), Some(sg_id)) = (rs.item_def_id, rs.set_group_id) {
@@ -1190,7 +1190,7 @@ impl OpenMuPg {
         )
         .fetch_all(&self.pool)
         .await
-        .unwrap_or_default();
+        .map_err(|e| format!("读取装备属性需求失败：{e}"))?;
         let mut req_map: HashMap<Uuid, (i32, i32, i32, i32, i32, i32)> = HashMap::new();
         for (item_id_opt, attr_id_opt, min_val) in raw_reqs {
             let (Some(item_id), Some(attr_id)) = (item_id_opt, attr_id_opt) else {
@@ -1243,26 +1243,26 @@ impl OpenMuPg {
         )
         .fetch_all(&self.pool)
         .await
-        .unwrap_or_default();
+        .map_err(|e| format!("读取职业目录失败：{e}"))?;
         let raw_stat_defs: Vec<(Option<Uuid>, Option<Uuid>, f32, bool)> = sqlx::query_as(
             r#"SELECT "CharacterClassId", "AttributeId", "BaseValue"::float4, "IncreasableByPlayer" FROM config."StatAttributeDefinition""#,
         )
         .fetch_all(&self.pool)
         .await
-        .unwrap_or_default();
+        .map_err(|e| format!("读取职业基础属性失败：{e}"))?;
         type RawRelRow = (Option<Uuid>, Option<Uuid>, Option<Uuid>, f32, i32);
         let raw_rels: Vec<RawRelRow> = sqlx::query_as(
             r#"SELECT "CharacterClassId", "InputAttributeId", "TargetAttributeId", "InputOperand"::float4, "InputOperator"::int4 FROM config."AttributeRelationship" WHERE "CharacterClassId" IS NOT NULL"#,
         )
         .fetch_all(&self.pool)
         .await
-        .unwrap_or_default();
+        .map_err(|e| format!("读取职业属性关系公式失败：{e}"))?;
         let raw_consts: Vec<(Option<Uuid>, Option<Uuid>, f32)> = sqlx::query_as(
             r#"SELECT "CharacterClassId", "DefinitionId", "Value"::float4 FROM config."ConstValueAttribute" WHERE "CharacterClassId" IS NOT NULL"#,
         )
         .fetch_all(&self.pool)
         .await
-        .unwrap_or_default();
+        .map_err(|e| format!("读取职业基础常量失败：{e}"))?;
 
         for (cid, cnum, cname, is_master) in raw_classes {
             let mut meta = crate::catalog::default_class_meta(&cname);
@@ -1327,7 +1327,7 @@ impl OpenMuPg {
         }
 
         // 7. 地图
-        let maps = self.list_all_maps().await.unwrap_or_default();
+        let maps = self.list_all_maps().await?;
         cat.maps = maps
             .into_iter()
             .map(|m| CatalogMapDef {
@@ -1974,16 +1974,20 @@ impl OpenMuPg {
                     links_to_insert.push(insert_opt(opt.id, spec_item.option_level.min(7) as i32));
                 }
             }
-            // 卓越属性 / 翅膀属性
+            // 卓越属性 / 翅膀属性（仅允许归属于该物品 option_def_ids 的合法词条）
             for exc_id in &spec_item.excellent_option_ids {
-                if catalog.options_by_id.contains_key(exc_id) {
-                    links_to_insert.push(insert_opt(*exc_id, 1));
+                if let Some(opt) = catalog.options_by_id.get(exc_id) {
+                    if def.option_def_ids.contains(&opt.option_def_id) {
+                        links_to_insert.push(insert_opt(*exc_id, 1));
+                    }
                 }
             }
-            // 再生强化
+            // 再生强化（仅允许归属于该物品 option_def_ids 的合法词条）
             if let Some(harm_id) = spec_item.harmony_option_id {
-                if catalog.options_by_id.contains_key(&harm_id) {
-                    links_to_insert.push(insert_opt(harm_id, spec_item.harmony_level.max(1) as i32));
+                if let Some(opt) = catalog.options_by_id.get(&harm_id) {
+                    if def.option_def_ids.contains(&opt.option_def_id) {
+                        links_to_insert.push(insert_opt(harm_id, spec_item.harmony_level.max(1) as i32));
+                    }
                 }
             }
             // 380 强化
@@ -2111,17 +2115,26 @@ impl OpenMuPg {
         Ok(())
     }
 
-    /// 原子更新角色五维与自由点（用于洗点、批量加点、切换预设，可选在同一事务内扣除 Zen 费用）
-    pub async fn apply_character_stats_atomic(
+    /// 在同一个 PG 行锁事务内重读最新五维与自由点、执行守恒计算闭包、可选扣除 Zen 并提交（杜绝并发竞态丢点）
+    pub async fn mutate_character_stats_atomic<F, R>(
         &self,
         char_id: Uuid,
-        new_stats: &CurrentStats,
         zen_fee: i32,
-    ) -> Result<(), String> {
+        compute: F,
+    ) -> Result<(CurrentStats, R), String>
+    where
+        F: FnOnce(&CurrentStats) -> Result<(CurrentStats, R), String>,
+    {
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
-        let row: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        type LockedCharRow = (Option<Uuid>, Option<Uuid>, i32, i32, i32);
+        let row: Option<LockedCharRow> = sqlx::query_as(
             r#"
-            SELECT c."InventoryId", a."VaultId"
+            SELECT
+                c."InventoryId",
+                a."VaultId",
+                c."LevelUpPoints",
+                COALESCE(c."UsedFruitPoints", 0)::int4,
+                COALESCE(c."UsedNegFruitPoints", 0)::int4
             FROM data."Character" c
             JOIN data."Account" a ON a."Id" = c."AccountId"
             WHERE c."Id" = $1
@@ -2132,10 +2145,41 @@ impl OpenMuPg {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| format!("锁定角色失败：{e}"))?;
-        let Some((inv_id, vault_id)) = row else {
+        let Some((inv_id, vault_id, level_up_points, used_fruit, used_neg_fruit)) = row else {
             return Err("未找到目标角色。".to_string());
         };
 
+        let stat_rows: Vec<(Uuid, f32)> = sqlx::query_as(
+            r#"SELECT "DefinitionId", "Value" FROM data."StatAttribute" WHERE "CharacterId" = $1 FOR UPDATE"#,
+        )
+        .bind(char_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| format!("锁定角色属性失败：{e}"))?;
+
+        let mut fresh = CurrentStats {
+            level: 1,
+            level_up_points,
+            used_fruit_points: used_fruit,
+            used_neg_fruit_points: used_neg_fruit,
+            ..Default::default()
+        };
+        for (def_id, val) in stat_rows {
+            let v = val.round() as i32;
+            match def_id.to_string().as_str() {
+                STAT_LEVEL => fresh.level = v,
+                STAT_MASTER_LEVEL => fresh.master_level = v,
+                STAT_RESETS => fresh.resets = v,
+                STAT_STRENGTH => fresh.strength = v,
+                STAT_AGILITY => fresh.agility = v,
+                STAT_VITALITY => fresh.vitality = v,
+                STAT_ENERGY => fresh.energy = v,
+                STAT_LEADERSHIP => fresh.leadership = v,
+                _ => {}
+            }
+        }
+
+        let (new_stats, out) = compute(&fresh)?;
         Self::charge_zen_in_tx(&mut tx, inv_id, vault_id, zen_fee).await?;
 
         sqlx::query(r#"UPDATE data."Character" SET "LevelUpPoints" = $2 WHERE "Id" = $1"#)
@@ -2157,7 +2201,7 @@ impl OpenMuPg {
         }
 
         tx.commit().await.map_err(|e| format!("保存属性修改失败：{e}"))?;
-        Ok(())
+        Ok((new_stats, out))
     }
 
     /// 玩家自助洗红名（可选原子扣 Zen）

@@ -622,8 +622,10 @@ pub fn admin_live_map_page(
             };
             let kick_btn = if !p.login_name.is_empty() && ctx.has_operator_key {
                 format!(
-                    r#"<form method="post" action="/admin/accounts/{}/disconnect" style="margin:0"><input type="hidden" name="csrf" value="{}"><input type="hidden" name="back" value="/admin/live-map"><button type="submit" class="btn btn-sm btn-danger">踢下线</button></form>"#,
+                    r#"<form method="post" action="/admin/accounts/{}/disconnect" style="margin:0" data-confirm-title="强制踢下线" data-confirm="确认强制断开账号「{}」（角色 {}）的游戏连接？" data-confirm-label="确认踢下线"><input type="hidden" name="csrf" value="{}"><input type="hidden" name="back" value="/admin/live-map"><button type="submit" class="btn btn-sm btn-danger">踢下线</button></form>"#,
                     urlencoding::encode(&p.login_name),
+                    esc(&p.login_name),
+                    esc(&p.character_name),
                     esc(ctx.csrf)
                 )
             } else {

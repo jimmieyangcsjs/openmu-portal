@@ -1189,7 +1189,9 @@ pub async fn admin_export_csv_get(
         coin_type: q.coin.as_deref().unwrap_or(""),
         note: q.note.as_deref().unwrap_or(""),
     };
-    match state.db.export_codes_csv(&filter).await {
+    let catalog = state.catalog.snapshot();
+    let overrides = state.db.load_i18n_override_map().await.unwrap_or_default();
+    match state.db.export_codes_csv(&filter, &catalog, &overrides).await {
         Ok(csv) => (
             [
                 (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
@@ -2238,15 +2240,22 @@ pub async fn admin_account_update_post(
     }
 }
 
+#[derive(Deserialize)]
+pub struct DisconnectAccountForm {
+    pub csrf: String,
+    #[serde(default)]
+    pub back: String,
+}
+
 pub async fn admin_account_disconnect_post(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(login): Path<String>,
-    Form(form): Form<CsrfForm>,
+    Form(form): Form<DisconnectAccountForm>,
 ) -> Response {
     let enc = urlencoding::encode(&login);
-    let back = format!("/admin/accounts/{enc}");
+    let back = safe_admin_back(&form.back, &format!("/admin/accounts/{enc}"));
     let Some(admin_sess) = get_admin_session(&state, &headers) else {
         return Redirect::to("/admin/login").into_response();
     };

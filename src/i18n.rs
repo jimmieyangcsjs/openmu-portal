@@ -309,7 +309,10 @@ pub fn item_name_zh(
 }
 
 pub fn ancient_set_zh(name: &str, overrides: &HashMap<(String, String), String>) -> String {
-    if let Some(ov) = overrides.get(&("ancient".to_string(), name.to_string())) {
+    if let Some(ov) = overrides
+        .get(&("ancient_set".to_string(), name.to_string()))
+        .or_else(|| overrides.get(&("ancient".to_string(), name.to_string())))
+    {
         return ov.clone();
     }
     if let Some(zh) = i18n_data::lookup_ancient_set(name) {
@@ -354,6 +357,13 @@ pub fn redeem_status_label(status: &str) -> &'static str {
 }
 
 pub fn option_type_zh(t: &str) -> String {
+    option_type_zh_with(t, &HashMap::new())
+}
+
+pub fn option_type_zh_with(t: &str, overrides: &HashMap<(String, String), String>) -> String {
+    if let Some(ov) = overrides.get(&("option".to_string(), t.to_string())) {
+        return ov.clone();
+    }
     match t {
         "Option" => "追加属性".to_string(),
         "Excellent Option" => "卓越属性".to_string(),

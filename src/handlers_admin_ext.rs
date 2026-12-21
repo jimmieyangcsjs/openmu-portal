@@ -16,8 +16,8 @@ use crate::i18n::class_name_zh;
 use crate::openmu::GrantOutcome;
 use crate::pg::DeliveryTarget;
 use crate::redeem::{
-    build_pg_item_specs, format_delivery_target_tag, summarize_rewards_zh, validate_reward_entries,
-    RewardEntry,
+    build_pg_item_specs, format_delivery_target_tag, merge_coin_progress, summarize_rewards_zh,
+    validate_reward_entries, RewardEntry,
 };
 use crate::security::{constant_time_str_eq, validate_login_name};
 use crate::views_admin_ext;
@@ -152,12 +152,19 @@ pub async fn admin_codes_generate_bundle_post(
     let mut template_id = None;
     let tpl_name = form.save_template_name.trim();
     if !tpl_name.is_empty() {
-        if let Ok(tid) = state
+        match state
             .db
             .create_template(tpl_name, form.note.trim(), &payload_norm)
             .await
         {
-            template_id = Some(tid);
+            Ok(tid) => template_id = Some(tid),
+            Err(e) => {
+                return redirect_with_msg(
+                    "/admin/codes",
+                    "err",
+                    &format!("保存模板「{tpl_name}」失败（未生成兑换码，请更换模板名或留空）：{e}"),
+                );
+            }
         }
     }
 
@@ -405,14 +412,24 @@ pub async fn admin_grant_bundle_post(
         let Some(ref pg) = state.pg else {
             return redirect_with_msg("/admin/grants", "err", "未配置 OPENMU_PG_URL，无法直发游戏内道具或金币。");
         };
-        if state.openmu.has_operator_key()
-            && state.openmu.is_account_online(login).await.unwrap_or(false)
-        {
-            return redirect_with_msg(
-                "/admin/grants",
-                "err",
-                "目标玩家当前在线！请先到「账号与角色管理」或「各地图监控」将其踢下线后再直发道具。",
-            );
+        if state.openmu.has_operator_key() {
+            match state.openmu.is_account_online(login).await {
+                Ok(true) => {
+                    return redirect_with_msg(
+                        "/admin/grants",
+                        "err",
+                        "目标玩家当前在线！请先到「账号与角色管理」或「各地图监控」将其踢下线后再直发道具。",
+                    );
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    return redirect_with_msg(
+                        "/admin/grants",
+                        "err",
+                        &format!("无法确认目标玩家离线状态（Operator API 异常：{e}），为防回档已中止直发。"),
+                    );
+                }
+            }
         }
         let tgt = target.as_ref().expect("checked");
         if let Err(e) = pg
@@ -435,25 +452,33 @@ pub async fn admin_grant_bundle_post(
     } else {
         form.reason.trim().to_string()
     };
+    let mut coin_progress = merge_coin_progress(&entries, &base_ref, "");
     let mut coin_errs = Vec::new();
-    let mut coin_idx = 0usize;
-    for e in &entries {
-        if let RewardEntry::Coin { coin_type, amount } = e {
-            let sub_ref = format!("{base_ref}-c{coin_idx}");
-            coin_idx += 1;
-            match state
-                .openmu
-                .grant_coins(login, coin_type, *amount, &reason, &sub_ref)
-                .await
-            {
-                GrantOutcome::Granted(_) | GrantOutcome::AlreadyGranted(_) => {}
-                GrantOutcome::Rejected(err) | GrantOutcome::Uncertain(err) => {
-                    coin_errs.push(format!("{coin_type}: {err}"));
-                }
+    for cp in &mut coin_progress {
+        match state
+            .openmu
+            .grant_coins(login, &cp.coin_type, cp.amount, &reason, &cp.reference)
+            .await
+        {
+            GrantOutcome::Granted(gid) | GrantOutcome::AlreadyGranted(gid) => {
+                cp.status = "succeeded".to_string();
+                cp.grant_id = gid;
+                cp.error = None;
+            }
+            GrantOutcome::Rejected(err) => {
+                cp.status = "rejected".to_string();
+                cp.error = Some(err.clone());
+                coin_errs.push(format!("{}: {err}", cp.coin_type));
+            }
+            GrantOutcome::Uncertain(err) => {
+                cp.status = "uncertain".to_string();
+                cp.error = Some(err.clone());
+                coin_errs.push(format!("{}: {err}", cp.coin_type));
             }
         }
     }
 
+    let coin_progress_json = serde_json::to_string(&coin_progress).unwrap_or_default();
     let target_tag = format_delivery_target_tag(target.as_ref());
     let payload_norm = serde_json::to_string(&entries).unwrap_or_default();
     let status = if coin_errs.is_empty() { "succeeded" } else { "uncertain" };
@@ -469,6 +494,8 @@ pub async fn admin_grant_bundle_post(
             &summary,
             &payload_norm,
             &target_tag,
+            true,
+            &coin_progress_json,
             &base_ref,
             status,
             err_joined.as_deref(),

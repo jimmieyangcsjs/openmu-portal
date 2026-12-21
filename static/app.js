@@ -394,6 +394,9 @@ function escHtml(str) {
     if (data.duplicate_codes && data.duplicate_codes.length) {
       html += '<div class="alert alert-info"><span>已自动忽略重复输入的兑换码：' + escHtml(data.duplicate_codes.join("、")) + "</span></div>";
     }
+    if (data.truncated_count && data.truncated_count > 0) {
+      html += '<div class="alert alert-info"><span>单次最多批量预览 20 个兑换码，超出上限的 ' + data.truncated_count + " 个兑换码已被截断，请分批兑换。</span></div>";
+    }
     html += '<div class="preview-code-list">';
     (data.items || []).forEach(function (it) {
       var cardCls = it.status === "valid" ? "preview-code-card valid" : "preview-code-card invalid";
@@ -926,21 +929,23 @@ function loadPresetToSim(s, a, v, e, c) {
             cfgBox.innerHTML = '<div class="alert alert-err"><span>' + escHtml(d.error) + "</span></div>";
             return;
           }
-          var h = '<div class="bb-cfg-head"><div><strong>' + escHtml(d.zh_name) + '</strong> <span class="hint">(' + escHtml(d.raw_name) + " · 组" + d.group + ":" + d.number + " · 占" + d.width + "×" + d.height + "格" + (d.is_bound_to_character || !d.is_storable ? " · 仅限角色背包" : "") + ')</span></div><button type="button" class="btn btn-sm bb-cfg-close">收起</button></div>';
+          var item = d.item || d;
+          var itemNameZh = item.name_zh || item.raw_name || "";
+          var h = '<div class="bb-cfg-head"><div><strong>' + escHtml(itemNameZh) + '</strong> <span class="hint">(' + escHtml(item.raw_name) + " · 组" + item.group + ":" + item.number + " · 占" + item.width + "×" + item.height + "格" + (item.is_bound_to_character || !item.is_storable ? " · 仅限角色背包" : "") + ')</span></div><button type="button" class="btn btn-sm bb-cfg-close">收起</button></div>';
           h += '<div class="form-row" style="margin-top:8px">';
-          h += '<div class="field"><label>强化等级 (0~' + d.max_item_level + ')</label><input type="number" class="cfg-lv" min="0" max="' + d.max_item_level + '" value="0"></div>';
+          h += '<div class="field"><label>强化等级 (0~' + item.max_item_level + ')</label><input type="number" class="cfg-lv" min="0" max="' + item.max_item_level + '" value="0"></div>';
           h += '<div class="field"><label>数量 (1~20)</label><input type="number" class="cfg-qty" min="1" max="20" value="1"></div>';
           if (d.can_option) {
             h += '<div class="field"><label>追加属性 (0~7 对应 +0~+28)</label><select class="cfg-opt"><option value="0">无追加</option><option value="1">+4 (1)</option><option value="2">+8 (2)</option><option value="3">+12 (3)</option><option value="4">+16 (4)</option><option value="5">+20 (5)</option><option value="6">+24 (6)</option><option value="7">+28 (7)</option></select></div>';
           }
-          if (d.max_sockets > 0) {
-            h += '<div class="field"><label>镶嵌空槽 (0~' + d.max_sockets + ')</label><input type="number" class="cfg-sock" min="0" max="' + d.max_sockets + '" value="0"></div>';
+          if (item.max_sockets > 0) {
+            h += '<div class="field"><label>镶嵌空槽 (0~' + item.max_sockets + ')</label><input type="number" class="cfg-sock" min="0" max="' + item.max_sockets + '" value="0"></div>';
           }
           h += '<div class="field"><label>限时小时（0=永久）</label><input type="number" class="cfg-exp" min="0" max="8760" value="0"></div>';
           h += "</div>";
 
           h += '<div class="inline-form" style="margin:6px 0;flex-wrap:wrap">';
-          if (d.has_skill) h += '<label class="checkbox-line"><input type="checkbox" class="cfg-skill"> 附带技能</label>';
+          if (item.has_skill) h += '<label class="checkbox-line"><input type="checkbox" class="cfg-skill"> 附带技能</label>';
           if (d.can_luck) h += '<label class="checkbox-line"><input type="checkbox" class="cfg-luck"> 附带幸运</label>';
           if (d.can_guardian) h += '<label class="checkbox-line"><input type="checkbox" class="cfg-guard"> 380 守护强化</label>';
           h += "</div>";
@@ -956,7 +961,7 @@ function loadPresetToSim(s, a, v, e, c) {
           if (d.ancient_sets && d.ancient_sets.length) {
             h += '<div class="form-row"><div class="field"><label>远古套装</label><select class="cfg-anc"><option value="">非套装</option>';
             d.ancient_sets.forEach(function (st) {
-              h += '<option value="' + escHtml(st.item_of_set_id) + '">' + escHtml(st.set_name_zh) + " (" + escHtml(st.set_name_raw) + ")</option>";
+              h += '<option value="' + escHtml(st.item_of_set_id) + '">' + escHtml(st.set_name_zh) + " (" + escHtml(st.raw_name || "") + ")</option>";
             });
             h += '</select></div><div class="field"><label>套装附加属性</label><select class="cfg-anc-lv"><option value="5">+5 体力</option><option value="10">+10 体力</option></select></div></div>';
           }
@@ -985,11 +990,11 @@ function loadPresetToSim(s, a, v, e, c) {
               var expH = parseInt((cfgBox.querySelector(".cfg-exp") || {}).value || "0", 10) || 0;
               var entry = {
                 kind: "item",
-                definition_id: d.id,
-                group: d.group,
-                number: d.number,
-                name_en: d.raw_name,
-                _label_zh: d.zh_name,
+                definition_id: item.id,
+                group: item.group,
+                number: item.number,
+                name_en: item.raw_name,
+                _label_zh: itemNameZh,
                 level: parseInt((cfgBox.querySelector(".cfg-lv") || {}).value || "0", 10) || 0,
                 has_skill: !!(cfgBox.querySelector(".cfg-skill") && cfgBox.querySelector(".cfg-skill").checked),
                 has_luck: !!(cfgBox.querySelector(".cfg-luck") && cfgBox.querySelector(".cfg-luck").checked),
@@ -1007,7 +1012,7 @@ function loadPresetToSim(s, a, v, e, c) {
               entries.push(entry);
               sync();
               cfgBox.style.display = "none";
-              showToast("已加入礼包：" + d.zh_name);
+              showToast("已加入礼包：" + itemNameZh);
             });
           }
         })
@@ -1033,7 +1038,7 @@ function loadPresetToSim(s, a, v, e, c) {
           }
           var h = '<div class="bb-res-grid">';
           items.forEach(function (it) {
-            h += '<button type="button" class="bb-res-item" data-id="' + escHtml(it.id) + '"><strong>' + escHtml(it.zh_name) + '</strong><span class="hint">[' + it.group + ":" + it.number + "] " + escHtml(it.raw_name) + "</span></button>";
+            h += '<button type="button" class="bb-res-item" data-id="' + escHtml(it.id) + '"><strong>' + escHtml(it.name_zh || it.raw_name) + '</strong><span class="hint">[' + it.group + ":" + it.number + "] " + escHtml(it.raw_name) + "</span></button>";
           });
           h += "</div>";
           searchBox.innerHTML = h;
@@ -1202,7 +1207,7 @@ function loadPresetToSim(s, a, v, e, c) {
               ? '<a href="/admin/accounts/' + encodeURIComponent(p.login_name) + '">' + escHtml(p.login_name) + "</a>"
               : "-";
             var kick = p.login_name
-              ? '<form method="post" action="/admin/accounts/' + encodeURIComponent(p.login_name) + '/disconnect" style="margin:0"><input type="hidden" name="csrf" value="' + escHtml(csrf) + '"><input type="hidden" name="back" value="/admin/live-map"><button type="submit" class="btn btn-sm btn-danger">踢下线</button></form>'
+              ? '<form method="post" action="/admin/accounts/' + encodeURIComponent(p.login_name) + '/disconnect" style="margin:0" data-confirm-title="强制踢下线" data-confirm="确认强制断开账号「' + escHtml(p.login_name) + '」（角色 ' + escHtml(p.character_name) + '）的游戏连接？" data-confirm-label="确认踢下线"><input type="hidden" name="csrf" value="' + escHtml(csrf) + '"><input type="hidden" name="back" value="/admin/live-map"><button type="submit" class="btn btn-sm btn-danger">踢下线</button></form>'
               : "";
             return '<tr><th><a href="/characters/' + encodeURIComponent(p.character_name) + '" target="_blank" rel="noopener">' + escHtml(p.character_name) + "</a></th><td>" + accHtml + "</td><td>" + escHtml(p.class_zh) + '</td><td class="mono">Lv.' + p.level + " / M." + p.master_level + " / " + p.resets + "转</td><td><strong>" + escHtml(p.map_name_zh) + '</strong> <span class="mono">(' + p.x + ", " + p.y + ")</span></td><td>" + escHtml(p.guild_name || "-") + "</td><td>" + escHtml(p.hero_state_zh) + " · " + escHtml(p.server_label) + '</td><td><div class="actions-cell">' + kick + "</div></td></tr>";
           }).join("");
@@ -1246,7 +1251,18 @@ function loadPresetToSim(s, a, v, e, c) {
       }
     }
 
-    if (intervalSel) intervalSel.addEventListener("change", resetTimer);
+    if (intervalSel) {
+      try {
+        var saved = localStorage.getItem("mu_live_map_refresh_secs");
+        if (saved !== null && intervalSel.querySelector('option[value="' + saved + '"]')) {
+          intervalSel.value = saved;
+        }
+      } catch (e) {}
+      intervalSel.addEventListener("change", function () {
+        try { localStorage.setItem("mu_live_map_refresh_secs", intervalSel.value); } catch (e) {}
+        resetTimer();
+      });
+    }
     if (manualBtn) manualBtn.addEventListener("click", function () { fetchLive(true); });
     if (showAllBtn) showAllBtn.addEventListener("click", function () { selectedMap = null; renderAll(); });
     if (searchInput) searchInput.addEventListener("input", renderAll);

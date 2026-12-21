@@ -47,6 +47,8 @@ pub struct PeriodEarnings {
     pub redeem_wc_c: i64,
     pub redeem_wc_p: i64,
     pub redeem_gp: i64,
+    pub redeem_zen: i64,
+    pub redeem_items_count: i64,
     pub minigames: Vec<MiniGameEarningsItem>,
     pub daily_buckets: Vec<DailyEarningsBucket>,
 }
@@ -100,7 +102,7 @@ impl SnapshotCoordinator {
                 let _ = db.insert_character_snapshots(&rows).await;
             }
         }
-        let _ = db.prune_old_snapshots(45).await;
+        let _ = db.prune_old_snapshots(90).await;
     }
 }
 
@@ -189,6 +191,8 @@ pub fn compute_period_earnings(
     let mut redeem_wc_c = 0i64;
     let mut redeem_wc_p = 0i64;
     let mut redeem_gp = 0i64;
+    let mut redeem_zen = 0i64;
+    let mut redeem_items_count = 0i64;
 
     for log in redeem_logs {
         if log.status != "succeeded" {
@@ -203,15 +207,20 @@ pub fn compute_period_earnings(
         redeem_count += 1;
         if let Ok(entries) = parse_log_rewards(log) {
             for e in entries {
-                if let RewardEntry::Coin { coin_type, amount } = e {
-                    if amount > 0 {
-                        match coin_type.as_str() {
-                            "WCoinC" => redeem_wc_c += amount as i64,
-                            "WCoinP" => redeem_wc_p += amount as i64,
-                            "GoblinPoints" => redeem_gp += amount as i64,
-                            _ => {}
-                        }
+                match e {
+                    RewardEntry::Coin { coin_type, amount } if amount > 0 => match coin_type.as_str() {
+                        "WCoinC" => redeem_wc_c += amount as i64,
+                        "WCoinP" => redeem_wc_p += amount as i64,
+                        "GoblinPoints" => redeem_gp += amount as i64,
+                        _ => {}
+                    },
+                    RewardEntry::Zen { amount } if amount > 0 => {
+                        redeem_zen = redeem_zen.saturating_add(amount as i64);
                     }
+                    RewardEntry::Item { quantity, .. } => {
+                        redeem_items_count += (quantity.max(1)) as i64;
+                    }
+                    _ => {}
                 }
             }
         }
@@ -262,6 +271,8 @@ pub fn compute_period_earnings(
         redeem_wc_c,
         redeem_wc_p,
         redeem_gp,
+        redeem_zen,
+        redeem_items_count,
         minigames: minigames_out,
         daily_buckets,
     }

@@ -10,7 +10,6 @@ use std::time::Duration;
 use uuid::Uuid;
 
 use crate::catalog::{calculate_next_reset, estimate_total_reset_points};
-use crate::db::EffectiveSettings;
 use crate::handlers::{
     client_ip, get_player_session, make_ctx, redirect_with_msg, AppState,
 };
@@ -189,17 +188,23 @@ fn char_redirect_path(name: &str) -> String {
     format!("/account/characters/{}", urlencoding::encode(name))
 }
 
-/// 校验玩家离线（当配置了 Operator API 时强制拦截在线写入，防回档）
+/// 校验玩家离线（当配置了 Operator API 时强制 fail-closed，通信异常亦拒绝写入防回档）
 async fn ensure_player_offline(state: &AppState, login_name: &str) -> Result<(), String> {
     if state.openmu.has_operator_key() {
-        if let Ok(true) = state.openmu.is_account_online(login_name).await {
-            return Err("检测到您的游戏账号当前在线，为避免角色数据回档或异常，请先退出游戏角色后再执行此操作。".to_string());
+        match state.openmu.is_account_online(login_name).await {
+            Ok(true) => {
+                return Err("检测到您的游戏账号当前在线，为避免角色数据回档或异常，请先退出游戏角色后再执行此操作。".to_string());
+            }
+            Ok(false) => {}
+            Err(e) => {
+                return Err(format!("无法确认游戏账号离线状态（OpenMU 运维接口异常：{e}），为防数据回档已中止本次操作。"));
+            }
         }
     }
     Ok(())
 }
 
-/// 辅助：若费用为商城币则先扣费，返回退款闭包信息；若为 Zen 则交给 PG 同事务扣除
+/// 辅助：若费用为商城币则先校验余额再扣费，返回退款凭据；若为 Zen 则交给 PG 同事务扣除
 async fn charge_coin_fee_if_needed(
     state: &AppState,
     login_name: &str,
@@ -212,6 +217,24 @@ async fn charge_coin_fee_if_needed(
     }
     if !matches!(fee_type, "WCoinC" | "WCoinP" | "GoblinPoints") {
         return Err(format!("无效的扣费币种配置：{fee_type}"));
+    }
+    if state.openmu.has_cashshop_balance_key() {
+        if let Ok(Some(summary)) = state.openmu.cash_shop_summary(login_name).await {
+            let bal = match fee_type {
+                "WCoinC" => summary.w_coin_c,
+                "WCoinP" => summary.w_coin_p,
+                "GoblinPoints" => summary.goblin_points,
+                _ => 0,
+            };
+            if bal < fee_amount as i64 {
+                return Err(format!(
+                    "{} 余额不足：需要 {}，当前余额 {}。",
+                    coin_type_label(fee_type),
+                    format_number(fee_amount as i64),
+                    format_number(bal)
+                ));
+            }
+        }
     }
     let ref_id = format!("portal-fee-{}", Uuid::new_v4().simple());
     match state
@@ -230,13 +253,36 @@ async fn charge_coin_fee_if_needed(
     }
 }
 
-async fn refund_coin_fee(state: &AppState, login_name: &str, charged: Option<(String, i32, String)>) {
-    if let Some((ct, amt, orig_ref)) = charged {
-        let refund_ref = format!("{orig_ref}-refund");
-        let _ = state
-            .openmu
-            .cash_shop_adjust_coins(login_name, &ct, amt, "自助操作失败自动退款", &refund_ref)
-            .await;
+async fn refund_coin_fee(
+    state: &AppState,
+    login_name: &str,
+    charged: Option<(String, i32, String)>,
+) -> Option<String> {
+    let (ct, amt, orig_ref) = charged?;
+    let refund_ref = format!("{orig_ref}-refund");
+    match state
+        .openmu
+        .cash_shop_adjust_coins(login_name, &ct, amt, "自助操作失败自动退款", &refund_ref)
+        .await
+    {
+        GrantOutcome::Granted(_) | GrantOutcome::AlreadyGranted(_) => {
+            let _ = state
+                .db
+                .record_fee_refund_log(login_name, &ct, amt, &refund_ref, "succeeded", None)
+                .await;
+            None
+        }
+        GrantOutcome::Rejected(e) | GrantOutcome::Uncertain(e) => {
+            let _ = state
+                .db
+                .record_fee_refund_log(login_name, &ct, amt, &refund_ref, "uncertain", Some(&e))
+                .await;
+            Some(format!(
+                "（注意：自动退还 {} {} 未确认，已登记至后台「核销与发放日志」待管理员一键补发，流水号 {refund_ref}）",
+                format_number(amt as i64),
+                coin_type_label(&ct)
+            ))
+        }
     }
 }
 
@@ -246,28 +292,6 @@ fn zen_fee_amount(fee_type: &str, fee_amount: i32) -> i32 {
     } else {
         0
     }
-}
-
-async fn check_daily_reset_quota(
-    state: &AppState,
-    settings: &EffectiveSettings,
-    login_name: &str,
-    char_id: &str,
-) -> Result<(), String> {
-    if settings.daily_stat_reset_limit <= 0 {
-        return Ok(());
-    }
-    let used = state
-        .db
-        .count_today_player_actions(login_name, char_id, &["stat_reset", "preset_apply"])
-        .await?;
-    if used >= settings.daily_stat_reset_limit as i64 {
-        return Err(format!(
-            "今日洗点/切换预设次数已达上限（{} 次/天，北京时间 00:00 重置）。",
-            settings.daily_stat_reset_limit
-        ));
-    }
-    Ok(())
 }
 
 pub async fn character_workbench_get(
@@ -323,7 +347,7 @@ pub async fn character_workbench_get(
     let (snaps_res, mg_res, logs_res, presets_res, today_used_res) = tokio::join!(
         state.db.list_character_snapshots_since(&char_id_str, &since_utc),
         pg.query_minigame_period_stats(ch.id, since_dt),
-        state.db.list_logs_for_player(&sess.login_name, 100),
+        state.db.list_logs_for_player_since(&sess.login_name, &since_utc),
         state.db.list_stat_presets(&sess.login_name, &char_id_str),
         state.db.count_today_player_actions(
             &sess.login_name,
@@ -414,23 +438,28 @@ pub async fn character_reset_stats_post(
         Err(e) => return redirect_with_msg(&back, "err", &e),
     };
     let char_id_str = ch.id.to_string();
-    if let Err(e) = check_daily_reset_quota(&state, &settings, &sess.login_name, &char_id_str).await {
-        return redirect_with_msg(&back, "err", &e);
-    }
-
     let class_meta = catalog.class_meta_for(&ch.class_name);
-    let plan = compute_conservation_reset(&class_meta, &ch.stats);
-    if plan.reclaimed_points <= 0 {
+    let preview_plan = compute_conservation_reset(&class_meta, &ch.stats);
+    if preview_plan.reclaimed_points <= 0 {
         return redirect_with_msg(&back, "err", "当前角色所有属性均已在职业初始值，无需洗点。");
     }
 
-    let mut after_stats = ch.stats.clone();
-    after_stats.strength = plan.new_strength;
-    after_stats.agility = plan.new_agility;
-    after_stats.vitality = plan.new_vitality;
-    after_stats.energy = plan.new_energy;
-    after_stats.leadership = plan.new_leadership;
-    after_stats.level_up_points = plan.new_level_up_points;
+    // 原子预占当日配额（防并发双发绕过上限）
+    let quota_log_id = match state
+        .db
+        .reserve_daily_player_action(
+            &sess.login_name,
+            &char_id_str,
+            "stat_reset",
+            &["stat_reset", "preset_apply"],
+            settings.daily_stat_reset_limit,
+            "pending",
+        )
+        .await
+    {
+        Ok(id) => id,
+        Err(e) => return redirect_with_msg(&back, "err", &e),
+    };
 
     let coin_charged = match charge_coin_fee_if_needed(
         &state,
@@ -442,25 +471,46 @@ pub async fn character_reset_stats_post(
     .await
     {
         Ok(c) => c,
-        Err(e) => return redirect_with_msg(&back, "err", &e),
+        Err(e) => {
+            let _ = state.db.rollback_player_action(quota_log_id).await;
+            return redirect_with_msg(&back, "err", &e);
+        }
     };
 
     let zen_fee = zen_fee_amount(&settings.stat_reset_fee_type, settings.stat_reset_fee_amount);
-    if let Err(e) = pg
-        .apply_character_stats_atomic(ch.id, &after_stats, zen_fee)
-        .await
-    {
-        refund_coin_fee(&state, &sess.login_name, coin_charged).await;
-        return redirect_with_msg(&back, "err", &format!("洗点失败：{e}"));
-    }
+    let mut_res = pg
+        .mutate_character_stats_atomic(ch.id, zen_fee, |fresh| {
+            let plan = compute_conservation_reset(&class_meta, fresh);
+            if plan.reclaimed_points <= 0 {
+                return Err("当前角色所有属性均已在职业初始值，无需洗点。".to_string());
+            }
+            let mut after = fresh.clone();
+            after.strength = plan.new_strength;
+            after.agility = plan.new_agility;
+            after.vitality = plan.new_vitality;
+            after.energy = plan.new_energy;
+            after.leadership = plan.new_leadership;
+            after.level_up_points = plan.new_level_up_points;
+            Ok((after, plan.reclaimed_points))
+        })
+        .await;
+
+    let (after_stats, reclaimed_points) = match mut_res {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = state.db.rollback_player_action(quota_log_id).await;
+            let refund_note = refund_coin_fee(&state, &sess.login_name, coin_charged)
+                .await
+                .unwrap_or_default();
+            return redirect_with_msg(&back, "err", &format!("洗点失败：{e}{refund_note}"));
+        }
+    };
 
     let _ = state
         .db
-        .log_player_action(
-            &sess.login_name,
-            &char_id_str,
-            "stat_reset",
-            &format!("reclaimed=+{}, free={}", plan.reclaimed_points, plan.new_level_up_points),
+        .update_player_action_detail(
+            quota_log_id,
+            &format!("reclaimed=+{reclaimed_points}, free={}", after_stats.level_up_points),
         )
         .await;
     redirect_with_msg(
@@ -468,8 +518,8 @@ pub async fn character_reset_stats_post(
         "ok",
         &format!(
             "洗点成功！已精准回收 +{} 点，当前可用自由点为 {} 点。",
-            format_number(plan.reclaimed_points as i64),
-            format_number(plan.new_level_up_points as i64)
+            format_number(reclaimed_points as i64),
+            format_number(after_stats.level_up_points as i64)
         ),
     )
 }
@@ -540,16 +590,18 @@ pub async fn character_add_stats_post(
         energy: form.add_energy,
         leadership: form.add_leadership,
     };
-    let next_stats = match validate_batch_add(&class_meta, &ch.stats, &delta) {
-        Ok(s) => s,
-        Err(e) => return redirect_with_msg(&back, "err", &e),
+    let (next_stats, spent) = match pg
+        .mutate_character_stats_atomic(ch.id, 0, |fresh| {
+            let next = validate_batch_add(&class_meta, fresh, &delta)?;
+            let spent = fresh.level_up_points - next.level_up_points;
+            Ok((next, spent))
+        })
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return redirect_with_msg(&back, "err", &format!("批量加点失败：{e}")),
     };
 
-    if let Err(e) = pg.apply_character_stats_atomic(ch.id, &next_stats, 0).await {
-        return redirect_with_msg(&back, "err", &format!("批量加点失败：{e}"));
-    }
-
-    let spent = ch.stats.level_up_points - next_stats.level_up_points;
     let _ = state
         .db
         .log_player_action(
@@ -688,10 +740,6 @@ pub async fn character_preset_apply_post(
         Err(e) => return redirect_with_msg(&back, "err", &e),
     };
     let char_id_str = ch.id.to_string();
-    if let Err(e) = check_daily_reset_quota(&state, &settings, &sess.login_name, &char_id_str).await {
-        return redirect_with_msg(&back, "err", &e);
-    }
-
     let Some(preset) = state
         .db
         .get_stat_preset(preset_id, &sess.login_name, &char_id_str)
@@ -710,8 +758,25 @@ pub async fn character_preset_apply_post(
         energy: preset.energy,
         leadership: preset.leadership,
     };
-    let next_stats = match compute_preset_apply(&class_meta, &ch.stats, &target_delta) {
-        Ok(s) => s,
+    // 预检点数是否足够，避免无效扣费
+    if let Err(e) = compute_preset_apply(&class_meta, &ch.stats, &target_delta) {
+        return redirect_with_msg(&back, "err", &e);
+    }
+
+    // 原子预占当日配额
+    let quota_log_id = match state
+        .db
+        .reserve_daily_player_action(
+            &sess.login_name,
+            &char_id_str,
+            "preset_apply",
+            &["stat_reset", "preset_apply"],
+            settings.daily_stat_reset_limit,
+            "pending",
+        )
+        .await
+    {
+        Ok(id) => id,
         Err(e) => return redirect_with_msg(&back, "err", &e),
     };
 
@@ -725,24 +790,34 @@ pub async fn character_preset_apply_post(
     .await
     {
         Ok(c) => c,
-        Err(e) => return redirect_with_msg(&back, "err", &e),
+        Err(e) => {
+            let _ = state.db.rollback_player_action(quota_log_id).await;
+            return redirect_with_msg(&back, "err", &e);
+        }
     };
 
     let zen_fee = zen_fee_amount(&settings.stat_reset_fee_type, settings.stat_reset_fee_amount);
-    if let Err(e) = pg
-        .apply_character_stats_atomic(ch.id, &next_stats, zen_fee)
+    let (next_stats, ()) = match pg
+        .mutate_character_stats_atomic(ch.id, zen_fee, |fresh| {
+            let next = compute_preset_apply(&class_meta, fresh, &target_delta)?;
+            Ok((next, ()))
+        })
         .await
     {
-        refund_coin_fee(&state, &sess.login_name, coin_charged).await;
-        return redirect_with_msg(&back, "err", &format!("应用预设失败：{e}"));
-    }
+        Ok(v) => v,
+        Err(e) => {
+            let _ = state.db.rollback_player_action(quota_log_id).await;
+            let refund_note = refund_coin_fee(&state, &sess.login_name, coin_charged)
+                .await
+                .unwrap_or_default();
+            return redirect_with_msg(&back, "err", &format!("应用预设失败：{e}{refund_note}"));
+        }
+    };
 
     let _ = state
         .db
-        .log_player_action(
-            &sess.login_name,
-            &char_id_str,
-            "preset_apply",
+        .update_player_action_detail(
+            quota_log_id,
             &format!("preset={}, free={}", preset.name, next_stats.level_up_points),
         )
         .await;
@@ -908,8 +983,10 @@ pub async fn character_clear_pk_post(
     };
     let zen_fee = zen_fee_amount(&settings.clear_pk_fee_type, settings.clear_pk_fee_amount);
     if let Err(e) = pg.player_clear_pk_atomic(ch.id, zen_fee).await {
-        refund_coin_fee(&state, &sess.login_name, coin_charged).await;
-        return redirect_with_msg(&back, "err", &format!("洗红失败：{e}"));
+        let refund_note = refund_coin_fee(&state, &sess.login_name, coin_charged)
+            .await
+            .unwrap_or_default();
+        return redirect_with_msg(&back, "err", &format!("洗红失败：{e}{refund_note}"));
     }
 
     let _ = state
