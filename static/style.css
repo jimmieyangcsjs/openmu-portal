@@ -1073,3 +1073,171 @@ dialog p {
   opacity: 0.45;
   cursor: not-allowed;
 }
+
+
+/* === Upgraded Portal: Dynamic Pulse, Podium, Batch Redeem & Character Workbench === */
+.pulse-live {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 0.78rem;
+  color: var(--green);
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+.pulse-dot {
+  inline-size: 8px;
+  block-size: 8px;
+  border-radius: 50%;
+  background: var(--green);
+  box-shadow: 0 0 0 4px rgba(34, 197, 94, 0.22);
+}
+.pulse-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.84rem;
+}
+.pulse-row span { color: var(--muted); }
+.pulse-row strong { color: var(--text); }
+
+.podium-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 16px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: linear-gradient(180deg, rgba(212, 168, 79, 0.06) 0%, var(--bg-elev) 100%);
+  color: var(--text);
+  transition: border-color var(--ease), transform 120ms;
+}
+.podium-card:hover {
+  border-color: var(--gold);
+  transform: translateY(-2px);
+  text-decoration: none;
+}
+.podium-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.podium-name { font-size: 1.12rem; font-weight: 700; color: var(--gold-hi); }
+.podium-meta { font-size: 0.82rem; color: var(--muted); }
+
+.jewel-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.jewel-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--bg-elev);
+  border: 1px solid var(--border-strong);
+  font-size: 0.84rem;
+}
+.jewel-pill strong { color: var(--gold-hi); }
+
+.preview-code-list {
+  display: grid;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.preview-code-card {
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elev);
+}
+.preview-code-card.valid { border-color: rgba(34, 197, 94, 0.45); }
+.preview-code-card.invalid { border-color: rgba(239, 68, 68, 0.35); opacity: 0.92; }
+.preview-code-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+.preview-code-msg { font-size: 0.86rem; color: var(--muted); }
+.preview-reward-list {
+  margin: 8px 0 0;
+  padding-left: 18px;
+  font-size: 0.86rem;
+  display: grid;
+  gap: 4px;
+}
+
+.target-panel {
+  margin-top: 14px;
+  padding: 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(212, 168, 79, 0.38);
+  background: rgba(212, 168, 79, 0.05);
+}
+.target-panel h3 { margin: 0 0 8px; font-size: 0.98rem; }
+.target-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+  cursor: pointer;
+}
+.target-option.disabled { opacity: 0.5; cursor: not-allowed; }
+.target-option input[type="radio"] { margin-top: 4px; }
+
+.stat-breakdown {
+  display: grid;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  font-size: 0.86rem;
+}
+.stat-breakdown > div {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.stat-add-grid { display: grid; gap: 10px; }
+.stat-add-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.stat-add-row label { font-size: 0.88rem; font-weight: 600; }
+.stat-add-ctrl {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.stat-add-ctrl input { width: 92px; }
+
+.sim-pool-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+  border: 1px solid var(--border);
+  font-size: 0.88rem;
+}
+.gear-warn-list {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  font-size: 0.84rem;
+}

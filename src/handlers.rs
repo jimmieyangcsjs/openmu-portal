@@ -9,8 +9,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+use crate::catalog::CatalogCache;
 use crate::config::Config;
 use crate::db::{CodeFilter, CreateBatchParams, Db, EffectiveSettings};
+use crate::live_map::LiveMapService;
 use crate::openmu::{
     GrantOutcome, LoginOutcome, OpenMuClient, PasswordChangeOutcome, RegisterOutcome, WebsiteAccount,
 };
@@ -21,6 +23,7 @@ use crate::security::{
     constant_time_str_eq, new_random_hex, now_unix, sign_token, validate_email, validate_login_name,
     validate_password, verify_token, AdminSession, CaptchaStore, PlayerSession, RateLimiter,
 };
+use crate::snapshots::SnapshotCoordinator;
 use crate::views::{self, captcha_data_uri, AdminCtx, LayoutCtx};
 
 const PLAYER_COOKIE: &str = "mu_portal_session";
@@ -33,6 +36,9 @@ pub struct AppState {
     pub db: Db,
     pub openmu: OpenMuClient,
     pub pg: Option<OpenMuPg>,
+    pub catalog: CatalogCache,
+    pub snapshots: SnapshotCoordinator,
+    pub live_map: LiveMapService,
     pub limiter: RateLimiter,
     pub captcha: CaptchaStore,
     pub account_cache: Mutex<HashMap<String, (WebsiteAccount, Instant)>>,
@@ -67,7 +73,7 @@ impl AppState {
         map.remove(&login.to_ascii_lowercase());
     }
 
-    fn store_generated(&self, codes: Vec<String>) -> String {
+    pub(crate) fn store_generated(&self, codes: Vec<String>) -> String {
         let key = new_random_hex(12);
         let mut map = self.generated_cache.lock().expect("generated cache poisoned");
         let now = Instant::now();
@@ -76,7 +82,7 @@ impl AppState {
         key
     }
 
-    fn take_generated(&self, key: &str) -> Option<Vec<String>> {
+    pub(crate) fn take_generated(&self, key: &str) -> Option<Vec<String>> {
         let mut map = self.generated_cache.lock().expect("generated cache poisoned");
         map.remove(key).and_then(|(v, exp)| (exp > Instant::now()).then_some(v))
     }
@@ -147,7 +153,7 @@ fn clear_cookie_header(name: &str, secure: bool) -> HeaderValue {
     set_cookie_header(name, "", 0, secure)
 }
 
-fn get_player_session(state: &AppState, headers: &HeaderMap) -> Option<PlayerSession> {
+pub(crate) fn get_player_session(state: &AppState, headers: &HeaderMap) -> Option<PlayerSession> {
     let raw = read_cookie(headers, PLAYER_COOKIE)?;
     let sess: PlayerSession = verify_token(&state.cfg.session_secret, &raw)?;
     if sess.exp <= now_unix() {
@@ -156,7 +162,7 @@ fn get_player_session(state: &AppState, headers: &HeaderMap) -> Option<PlayerSes
     Some(sess)
 }
 
-fn get_admin_session(state: &AppState, headers: &HeaderMap) -> Option<AdminSession> {
+pub(crate) fn get_admin_session(state: &AppState, headers: &HeaderMap) -> Option<AdminSession> {
     let raw = read_cookie(headers, ADMIN_COOKIE)?;
     let sess: AdminSession = verify_token(&state.cfg.session_secret, &raw)?;
     if sess.exp <= now_unix() {
@@ -165,7 +171,7 @@ fn get_admin_session(state: &AppState, headers: &HeaderMap) -> Option<AdminSessi
     Some(sess)
 }
 
-fn client_ip(state: &AppState, headers: &HeaderMap, addr: SocketAddr) -> String {
+pub(crate) fn client_ip(state: &AppState, headers: &HeaderMap, addr: SocketAddr) -> String {
     if state.cfg.trust_proxy {
         if let Some(ip) = headers
             .get("x-forwarded-for")
@@ -196,13 +202,13 @@ fn safe_next(next: &str) -> &str {
     }
 }
 
-fn redirect_with_msg(path: &str, key: &str, msg: &str) -> Response {
+pub(crate) fn redirect_with_msg(path: &str, key: &str, msg: &str) -> Response {
     let sep = if path.contains('?') { '&' } else { '?' };
     let target = format!("{path}{sep}{key}={}", urlencoding::encode(msg));
     Redirect::to(&target).into_response()
 }
 
-fn make_ctx<'a>(
+pub(crate) fn make_ctx<'a>(
     settings: &'a EffectiveSettings,
     active: &'a str,
     title: &'a str,
@@ -217,7 +223,7 @@ fn make_ctx<'a>(
     }
 }
 
-fn make_admin_ctx<'a>(
+pub(crate) fn make_admin_ctx<'a>(
     state: &AppState,
     settings: &'a EffectiveSettings,
     active: &'a str,
@@ -250,16 +256,28 @@ pub async fn home(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Htm
     let sess = get_player_session(&state, &headers);
     let settings = state.db.get_effective_settings(&state.cfg).await;
     let ctx = make_ctx(&settings, "home", "首页", sess.as_ref());
-    let (status_res, events_res, announcements) = tokio::join!(
+    let (status_res, events_res, announcements, top_res, overrides_res) = tokio::join!(
         state.openmu.status(),
         state.openmu.events(),
-        state.db.list_public_announcements(10)
+        state.db.list_public_announcements(10),
+        state.openmu.ranking(3, None),
+        state.db.load_i18n_override_map(),
     );
+    let pg_stats = if let Some(ref pg) = state.pg {
+        pg.get_stats().await.ok()
+    } else {
+        None
+    };
+    let top_chars = top_res.unwrap_or_default();
+    let overrides = overrides_res.unwrap_or_default();
     Html(views::home_page(
         &ctx,
         status_res.as_ref().map_err(|s| s.as_str()),
         events_res.as_deref().map_err(|s| s.as_str()),
         &announcements.unwrap_or_default(),
+        &top_chars,
+        pg_stats.as_ref(),
+        &overrides,
     ))
 }
 
@@ -486,12 +504,29 @@ pub async fn account_get(
     let Some(sess) = get_player_session(&state, &headers) else {
         return Redirect::to("/login?next=/account").into_response();
     };
+    if let Some(ref pg) = state.pg {
+        state
+            .snapshots
+            .maybe_capture_for_account(&state.db, pg, &sess.login_name)
+            .await;
+    }
     let settings = state.db.get_effective_settings(&state.cfg).await;
     let snapshot = state.get_account_snapshot(&sess.login_name);
-    let (cash_shop_res, logs_res) = tokio::join!(
+    let (cash_shop_res, logs_res, overrides_res) = tokio::join!(
         state.openmu.cash_shop_summary(&sess.login_name),
-        state.db.list_logs_for_player(&sess.login_name, 50)
+        state.db.list_logs_for_player(&sess.login_name, 50),
+        state.db.load_i18n_override_map(),
     );
+    let overrides = overrides_res.unwrap_or_default();
+    let (pg_chars, assets) = if let Some(ref pg) = state.pg {
+        let (c_res, a_res) = tokio::join!(
+            pg.list_account_characters_for_player(&sess.login_name),
+            pg.get_account_asset_overview(&sess.login_name, &overrides)
+        );
+        (c_res.ok(), a_res.ok().flatten())
+    } else {
+        (None, None)
+    };
     let cash_shop = cash_shop_res.ok().flatten();
     let logs = logs_res.unwrap_or_default();
 
@@ -501,9 +536,12 @@ pub async fn account_get(
         &sess.csrf,
         &sess.login_name,
         snapshot.as_ref(),
+        pg_chars.as_deref(),
+        assets.as_ref(),
         cash_shop.as_ref(),
         state.openmu.has_cashshop_balance_key(),
         &logs,
+        &overrides,
         q.ok.as_deref(),
         q.err.as_deref(),
     ))
@@ -732,11 +770,15 @@ pub async fn character_get(
     let settings = state.db.get_effective_settings(&state.cfg).await;
     let title = format!("角色档案 - {name}");
     let ctx = make_ctx(&settings, "ranking", &title, sess.as_ref());
-    let res = state.openmu.character(&name).await;
+    let (res, ov) = tokio::join!(
+        state.openmu.character(&name),
+        state.db.load_i18n_override_map()
+    );
     Html(views::character_page(
         &ctx,
         &name,
         res.as_ref().map(|o| o.as_ref()).map_err(|s| s.as_str()),
+        &ov.unwrap_or_default(),
     ))
 }
 
@@ -744,8 +786,12 @@ pub async fn events_get(State(state): State<Arc<AppState>>, headers: HeaderMap) 
     let sess = get_player_session(&state, &headers);
     let settings = state.db.get_effective_settings(&state.cfg).await;
     let ctx = make_ctx(&settings, "events", "活动预告", sess.as_ref());
-    let res = state.openmu.events().await;
-    Html(views::events_page(&ctx, res.as_deref().map_err(|s| s.as_str())))
+    let (res, ov) = tokio::join!(state.openmu.events(), state.db.load_i18n_override_map());
+    Html(views::events_page(
+        &ctx,
+        res.as_deref().map_err(|s| s.as_str()),
+        &ov.unwrap_or_default(),
+    ))
 }
 
 // === 管理员后台 ===

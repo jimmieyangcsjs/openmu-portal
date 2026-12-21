@@ -3,6 +3,7 @@ mod config;
 mod db;
 mod grid;
 mod handlers;
+mod handlers_player;
 mod i18n;
 mod i18n_data;
 mod icons;
@@ -14,6 +15,7 @@ mod security;
 mod snapshots;
 mod stats;
 mod views;
+mod views_player;
 
 use axum::http::header;
 use axum::http::HeaderValue;
@@ -27,12 +29,15 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::trace::TraceLayer;
 use tracing_subscriber::EnvFilter;
 
+use crate::catalog::CatalogCache;
 use crate::config::Config;
 use crate::db::Db;
 use crate::handlers::AppState;
+use crate::live_map::LiveMapService;
 use crate::openmu::OpenMuClient;
 use crate::pg::OpenMuPg;
 use crate::security::{CaptchaStore, RateLimiter};
+use crate::snapshots::SnapshotCoordinator;
 
 #[tokio::main]
 async fn main() {
@@ -91,6 +96,9 @@ async fn main() {
         db,
         openmu,
         pg,
+        catalog: CatalogCache::new(),
+        snapshots: SnapshotCoordinator::new(),
+        live_map: LiveMapService::new(),
         limiter: RateLimiter::new(),
         captcha: CaptchaStore::default(),
         account_cache: Mutex::new(HashMap::new()),
@@ -110,7 +118,17 @@ async fn main() {
         .route("/logout", post(handlers::logout_post))
         .route("/account", get(handlers::account_get))
         .route("/account/password", post(handlers::account_password_post))
+        .route("/account/characters/{name}", get(handlers_player::character_workbench_get))
+        .route("/account/characters/{name}/reset-stats", post(handlers_player::character_reset_stats_post))
+        .route("/account/characters/{name}/add-stats", post(handlers_player::character_add_stats_post))
+        .route("/account/characters/{name}/presets/save", post(handlers_player::character_preset_save_post))
+        .route("/account/characters/{name}/presets/{id}/apply", post(handlers_player::character_preset_apply_post))
+        .route("/account/characters/{name}/presets/{id}/delete", post(handlers_player::character_preset_delete_post))
+        .route("/account/characters/{name}/unstuck", post(handlers_player::character_unstuck_post))
+        .route("/account/characters/{name}/clear-pk", post(handlers_player::character_clear_pk_post))
         .route("/redeem", get(handlers::redeem_get).post(handlers::redeem_post))
+        .route("/api/redeem/preview", post(handlers_player::api_redeem_preview))
+        .route("/api/redeem/confirm", post(handlers_player::api_redeem_confirm))
         .route("/ranking", get(handlers::ranking_get))
         .route("/characters/{name}", get(handlers::character_get))
         .route("/events", get(handlers::events_get))

@@ -1,5 +1,6 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use crate::db::{
@@ -10,8 +11,8 @@ use crate::i18n::*;
 use crate::icons;
 use crate::openmu::*;
 use crate::pg::{
-    PgAccountDetail, PgAccountRow, PgCharacterDetail, PgCharacterRow, PgCharacterStats,
-    PgMapOption, PgStats,
+    PgAccountAssets, PgAccountDetail, PgAccountRow, PgCharacterDetail, PgCharacterRow,
+    PgCharacterStats, PgMapOption, PgPlayerCharSummary, PgStats,
 };
 
 pub fn esc(s: &str) -> String {
@@ -122,7 +123,7 @@ pub fn layout(ctx: &LayoutCtx<'_>, body: &str) -> String {
   </main>
   <footer class="site-footer">
     <div class="container">
-      {site} · {} · 连接：<span class="mono">{}:{}</span> · <a href="/admin">管理后台</a>
+      {site} · {} · 实时同步 OpenMU · <a href="/admin">管理后台</a>
     </div>
   </footer>
   {}
@@ -140,8 +141,6 @@ pub fn layout(ctx: &LayoutCtx<'_>, body: &str) -> String {
         aria_current(ctx.active, "redeem"),
         icons::ticket(15),
         esc(&ctx.settings.client_version),
-        esc(&ctx.settings.game_domain),
-        ctx.settings.game_port,
         confirm_dialog_html()
     )
 }
@@ -289,11 +288,15 @@ fn ann_category_badge(cat: &str) -> &'static str {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn home_page(
     ctx: &LayoutCtx<'_>,
     status: Result<&ServerStatus, &str>,
     events: Result<&[ServerEvents], &str>,
     announcements: &[AnnouncementRow],
+    top_chars: &[RankingEntry],
+    pg_stats: Option<&PgStats>,
+    overrides: &HashMap<(String, String), String>,
 ) -> String {
     let mut body = String::new();
 
@@ -306,9 +309,41 @@ pub fn home_page(
         );
     }
 
-    let online_num = match status {
-        Ok(s) => format_number(s.players),
-        Err(_) => "--".to_string(),
+    let (online_num, lines_summary, total_cap) = match status {
+        Ok(s) => {
+            let online_lines = s.servers.iter().filter(|g| g.is_online).count();
+            let total_lines = s.servers.len();
+            let cap: i64 = s.servers.iter().map(|g| g.maximum_players).sum();
+            let summary = if total_lines > 0 {
+                format!("{online_lines} / {total_lines} 条线路运行中")
+            } else {
+                "服务器状态正常".to_string()
+            };
+            (format_number(s.players), summary, cap)
+        }
+        Err(_) => ("--".to_string(), "正在同步服务器脉搏".to_string(), 0),
+    };
+
+    // 提取全服最近一场即将开启的活动，用于首页动态脉搏卡片
+    let mut flat_events: Vec<(&str, &ScheduledEvent)> = Vec::new();
+    if let Ok(servers) = events {
+        for sv in servers {
+            for ev in &sv.events {
+                flat_events.push((&sv.server_name, ev));
+            }
+        }
+        flat_events.sort_by(|a, b| a.1.next_start_utc.cmp(&b.1.next_start_utc));
+    }
+    let next_ev_html = if let Some((_, ev)) = flat_events.first() {
+        format!(
+            r#"<div class="pulse-row"><span>下场活动</span><strong>{}</strong></div>
+      <div class="pulse-row"><span>开启倒计时</span><strong class="mono" data-countdown-utc="{}">{}</strong></div>"#,
+            esc(&event_name_zh_with(&ev.name, overrides)),
+            esc(&ev.next_start_utc),
+            esc(&format_countdown(&ev.next_start_utc))
+        )
+    } else {
+        r#"<div class="pulse-row"><span>活动排期</span><strong><a href="/events">查看活动预告</a></strong></div>"#.to_string()
     };
 
     let mut actions = String::new();
@@ -321,7 +356,7 @@ pub fn home_page(
         let _ = write!(actions, r#"<a class="btn btn-primary" href="/login">{}<span>登录管理账号</span></a>"#, icons::user(16));
     }
     if ctx.settings.allow_redeem {
-        let _ = write!(actions, r#"<a class="btn" href="/redeem">{}<span>兑换福利码</span></a>"#, icons::ticket(16));
+        let _ = write!(actions, r#"<a class="btn" href="/redeem">{}<span>礼包兑换中心</span></a>"#, icons::ticket(16));
     }
     if let Some(ref dl) = ctx.settings.client_download_url {
         if dl.starts_with("http://") || dl.starts_with("https://") {
@@ -340,24 +375,75 @@ pub fn home_page(
   <div>
     <div class="hero-kicker">{}<span>{}</span></div>
     <h1>{}</h1>
-    <p>自助注册游戏账号、实时查看角色等级与装备、追踪全服排行与定时活动、使用兑换码领取商城积分，一站式管理您的冒险资产。</p>
+    <p>自助注册账号、管理角色属性与多套加点预设、查看周期成长收益、预览并批量兑换道具/商城礼包，一站式掌握勇者大陆实时战况。</p>
     <div class="hero-actions">{actions}</div>
   </div>
   <div class="hero-stat">
+    <div class="pulse-live"><span class="pulse-dot"></span><span>实时服务器脉搏</span></div>
     <div class="num">{online_num}</div>
-    <div class="label">当前在线玩家</div>
+    <div class="label">当前在线冒险者</div>
     <div class="conn">
-      <div>地址：<code>{}</code></div>
-      <div>端口：<code>{}</code></div>
+      <div class="pulse-row"><span>线路状态</span><strong>{}</strong></div>
+      {next_ev_html}
     </div>
   </div>
 </section>"#,
         icons::shield(14),
         esc(&ctx.settings.client_version),
         esc(&ctx.settings.site_title),
-        esc(&ctx.settings.game_domain),
-        ctx.settings.game_port
+        esc(&lines_summary)
     );
+
+    // 动态亮点条（全服概况 + 战力 Top 3）
+    if ctx.settings.show_home_highlights {
+        if let Some(ps) = pg_stats {
+            let _ = write!(
+                body,
+                r#"<div class="grid grid-4" style="margin-bottom:18px">
+  <div class="stat-card"><div class="label">注册冒险账号</div><div class="value gold">{}</div><div class="sub">大陆常驻勇士</div></div>
+  <div class="stat-card"><div class="label">已创建角色</div><div class="value">{}</div><div class="sub">全职业活跃角色</div></div>
+  <div class="stat-card"><div class="label">活跃战盟</div><div class="value green">{}</div><div class="sub">攻城与联盟势力</div></div>
+  <div class="stat-card"><div class="label">服务器总承载</div><div class="value amber">{}</div><div class="sub">{}</div></div>
+</div>"#,
+                format_number(ps.total_accounts),
+                format_number(ps.total_characters),
+                format_number(ps.total_guilds),
+                if total_cap > 0 { format_number(total_cap) } else { "-".to_string() },
+                esc(&lines_summary)
+            );
+        }
+        if !top_chars.is_empty() {
+            body.push_str(&format!(
+                r#"<section class="card"><div class="card-head"><h2>{}<span>勇者大陆巅峰三强</span></h2><a href="/ranking" class="btn btn-sm">{}<span>完整榜单</span></a></div><div class="grid grid-3">"#,
+                icons::trophy(18),
+                icons::trophy(14)
+            ));
+            for (idx, r) in top_chars.iter().take(3).enumerate() {
+                let medal = match idx {
+                    0 => r#"<span class="badge badge-gold">#1 榜首</span>"#,
+                    1 => r#"<span class="badge badge-blue">#2 亚军</span>"#,
+                    _ => r#"<span class="badge badge-amber">#3 季军</span>"#,
+                };
+                let enc = urlencoding::encode(&r.name);
+                let guild = r.guild_name.as_deref().unwrap_or("无战盟");
+                let _ = write!(
+                    body,
+                    r#"<a class="podium-card" href="/characters/{enc}">
+  <div class="podium-top">{medal}<span class="muted">{}</span></div>
+  <div class="podium-name">{}</div>
+  <div class="podium-meta">{}转 · Lv.{} · 大师 {} · 战盟：{}</div>
+</a>"#,
+                    esc(&class_name_zh(&r.class_name)),
+                    esc(&r.name),
+                    r.resets,
+                    r.level,
+                    r.master_level,
+                    esc(guild)
+                );
+            }
+            body.push_str("</div></section>");
+        }
+    }
 
     // 公告栏（若有）
     if !announcements.is_empty() {
@@ -415,7 +501,7 @@ pub fn home_page(
   <div class="sub">在线人数：<span class="mono">{} / {}</span></div>
   <div class="bar"><span style="width:{pct}%"></span></div>
 </div>"#,
-                    esc(&gs.name),
+                    esc(&server_name_zh(&gs.name)),
                     gs.players,
                     gs.maximum_players
                 );
@@ -436,25 +522,19 @@ pub fn home_page(
         icons::calendar(14)
     ));
     match events {
-        Ok(servers) => {
-            let mut flat: Vec<(&str, &ScheduledEvent)> = Vec::new();
-            for sv in servers {
-                for ev in &sv.events {
-                    flat.push((&sv.server_name, ev));
-                }
-            }
-            flat.sort_by(|a, b| a.1.next_start_utc.cmp(&b.1.next_start_utc));
-            if flat.is_empty() {
+        Ok(_) => {
+            if flat_events.is_empty() {
                 body.push_str(r#"<div class="empty">暂无近期定时活动信息。</div>"#);
             } else {
                 body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="home-events-cap" class="table-wrapper"><table><caption id="home-events-cap">近期即将开启的定时活动（北京时间 UTC+8）</caption><thead><tr><th>活动名称</th><th>所在线路</th><th>开启时间</th><th>倒计时</th></tr></thead><tbody>"#);
-                for (sname, ev) in flat.into_iter().take(6) {
+                for (sname, ev) in flat_events.into_iter().take(6) {
                     let _ = write!(
                         body,
-                        r#"<tr><th>{}</th><td data-label="所在线路">{}</td><td data-label="开启时间" class="mono">{}</td><td data-label="倒计时"><span class="badge badge-amber">{}</span></td></tr>"#,
-                        esc(&event_name_zh(&ev.name)),
-                        esc(sname),
+                        r#"<tr><th>{}</th><td data-label="所在线路">{}</td><td data-label="开启时间" class="mono">{}</td><td data-label="倒计时"><span class="badge badge-amber" data-countdown-utc="{}">{}</span></td></tr>"#,
+                        esc(&event_name_zh_with(&ev.name, overrides)),
+                        esc(&server_name_zh(sname)),
                         esc(&format_utc_to_beijing(&ev.next_start_utc)),
+                        esc(&ev.next_start_utc),
                         esc(&format_countdown(&ev.next_start_utc))
                     );
                 }
@@ -605,14 +685,17 @@ pub fn account_page(
     csrf: &str,
     login_name: &str,
     snapshot: Option<&WebsiteAccount>,
+    pg_chars: Option<&[PgPlayerCharSummary]>,
+    assets: Option<&PgAccountAssets>,
     cash_shop: Option<&CashShopSummary>,
     has_cashshop_key: bool,
     logs: &[RedeemLogRow],
+    overrides: &HashMap<(String, String), String>,
     ok: Option<&str>,
     err: Option<&str>,
 ) -> String {
     let mut body = format!(
-        r#"<div class="page-head"><div><h1>{}<span>个人中心</span></h1><p>当前登录账号：<strong>{}</strong></p></div><a class="btn btn-primary" href="/redeem">{}<span>兑换码中心</span></a></div>"#,
+        r#"<div class="page-head"><div><h1>{}<span>个人中心</span></h1><p>当前登录账号：<strong>{}</strong></p></div><a class="btn btn-primary" href="/redeem">{}<span>礼包兑换中心（支持批量）</span></a></div>"#,
         icons::user(22),
         esc(login_name),
         icons::ticket(15)
@@ -638,7 +721,7 @@ pub fn account_page(
             r#"<div class="stat-card"><div class="label">账号状态</div><div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap">{state_badge}{online_text}</div><div class="sub">在线状态为登录网站时快照</div></div>"#
         );
     } else {
-        body.push_str(r#"<div class="stat-card"><div class="label">账号状态</div><div class="value" style="font-size:1.1rem">已登录</div><div class="sub">重新登录可刷新角色快照</div></div>"#);
+        body.push_str(r#"<div class="stat-card"><div class="label">账号状态</div><div class="value" style="font-size:1.1rem">已登录</div><div class="sub">重新登录可刷新状态快照</div></div>"#);
     }
 
     if let Some(cs) = cash_shop {
@@ -658,54 +741,130 @@ pub fn account_page(
     }
     body.push_str("</div>");
 
-    body.push_str(&format!(r#"<section class="card"><h2>{}<span>我的角色</span></h2>"#, icons::sword(18)));
-    match snapshot {
-        Some(acc) if !acc.characters.is_empty() => {
-            body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="my-chars-cap" class="table-wrapper"><table><caption id="my-chars-cap">当前账号下的角色列表与位置快照</caption><thead><tr><th>角色名</th><th>职业</th><th>等级</th><th>大师</th><th>转生</th><th>金币 (Zen)</th><th>所在位置</th><th>操作</th></tr></thead><tbody>"#);
-            for ch in &acc.characters {
+    // 我的角色列表（优先实时 PG，提供直达「角色管理」工作台按钮）
+    body.push_str(&format!(
+        r#"<section class="card"><div class="card-head"><h2>{}<span>我的角色与成长管理</span></h2><span class="hint">点击「角色管理」可查看周期收益、守恒洗点、批量加点与多套加点预设</span></div>"#,
+        icons::sword(18)
+    ));
+    if let Some(chars) = pg_chars {
+        if chars.is_empty() {
+            body.push_str(r#"<div class="empty">您的账号下还没有创建角色，登录游戏即可创建。</div>"#);
+        } else {
+            body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="my-chars-cap" class="table-wrapper"><table><caption id="my-chars-cap">当前账号下的角色实时数据</caption><thead><tr><th>角色名</th><th>职业</th><th>等级 / 大师</th><th>转生</th><th>自由点</th><th>金币 (Zen)</th><th>所在位置</th><th>操作</th></tr></thead><tbody>"#);
+            for ch in chars {
                 let encoded = urlencoding::encode(&ch.name);
                 let _ = write!(
                     body,
-                    r#"<tr><th><a href="/characters/{encoded}">{}</a></th><td data-label="职业">{}</td><td data-label="等级" class="mono">{}</td><td data-label="大师" class="mono">{}</td><td data-label="转生" class="mono">{}</td><td data-label="金币" class="mono">{}</td><td data-label="位置">{} ({}, {})</td><td data-label="操作"><a class="btn btn-sm" href="/characters/{encoded}">查看装备</a></td></tr>"#,
+                    r#"<tr><th><a href="/account/characters/{encoded}">{}</a></th><td data-label="职业">{}</td><td data-label="等级" class="mono">{} / {}</td><td data-label="转生" class="mono">{}</td><td data-label="自由点" class="mono">{}</td><td data-label="金币" class="mono">{}</td><td data-label="位置">{} ({}, {})</td><td data-label="操作"><div class="actions-cell"><a class="btn btn-sm btn-primary" href="/account/characters/{encoded}">{}<span>角色管理</span></a><a class="btn btn-sm" href="/characters/{encoded}">装备</a></div></td></tr>"#,
                     esc(&ch.name),
                     esc(&class_name_zh(&ch.class_name)),
                     ch.level,
                     ch.master_level,
                     ch.resets,
-                    format_number(ch.money),
-                    esc(&map_name_zh(ch.map_name.as_deref())),
+                    format_number(ch.level_up_points as i64),
+                    format_number(ch.money as i64),
+                    esc(&map_name_zh_with(ch.map_name.as_deref(), overrides)),
                     ch.position_x,
-                    ch.position_y
+                    ch.position_y,
+                    icons::sliders(13)
                 );
             }
             body.push_str("</tbody></table></div>");
         }
-        Some(_) => body.push_str(r#"<div class="empty">您的账号下还没有创建角色，登录游戏即可创建。</div>"#),
-        None => body.push_str(r#"<div class="empty">会话快照已过期，重新登录后即可查看最新角色与坐标。</div>"#),
+    } else {
+        match snapshot {
+            Some(acc) if !acc.characters.is_empty() => {
+                body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="my-chars-cap" class="table-wrapper"><table><caption id="my-chars-cap">当前账号下的角色列表与位置快照</caption><thead><tr><th>角色名</th><th>职业</th><th>等级</th><th>大师</th><th>转生</th><th>金币 (Zen)</th><th>所在位置</th><th>操作</th></tr></thead><tbody>"#);
+                for ch in &acc.characters {
+                    let encoded = urlencoding::encode(&ch.name);
+                    let _ = write!(
+                        body,
+                        r#"<tr><th><a href="/characters/{encoded}">{}</a></th><td data-label="职业">{}</td><td data-label="等级" class="mono">{}</td><td data-label="大师" class="mono">{}</td><td data-label="转生" class="mono">{}</td><td data-label="金币" class="mono">{}</td><td data-label="位置">{} ({}, {})</td><td data-label="操作"><a class="btn btn-sm" href="/characters/{encoded}">查看装备</a></td></tr>"#,
+                        esc(&ch.name),
+                        esc(&class_name_zh(&ch.class_name)),
+                        ch.level,
+                        ch.master_level,
+                        ch.resets,
+                        format_number(ch.money),
+                        esc(&map_name_zh_with(ch.map_name.as_deref(), overrides)),
+                        ch.position_x,
+                        ch.position_y
+                    );
+                }
+                body.push_str("</tbody></table></div>");
+            }
+            Some(_) => body.push_str(r#"<div class="empty">您的账号下还没有创建角色，登录游戏即可创建。</div>"#),
+            None => body.push_str(r#"<div class="empty">会话快照已过期，重新登录后即可查看最新角色与坐标。</div>"#),
+        }
     }
     body.push_str("</section>");
+
+    // A4 账号公共仓库与宝石/金币资产总览
+    if let Some(ast) = assets {
+        let vault_tag = if !ast.vault_initialized {
+            r#"<span class="badge badge-gray">尚未开启仓库</span>"#
+        } else if ast.is_vault_extended {
+            r#"<span class="badge badge-gold">已扩展双页仓库 (240 格)</span>"#
+        } else {
+            r#"<span class="badge badge-green">标准公共仓库 (120 格)</span>"#
+        };
+        let _ = write!(
+            body,
+            r#"<section class="card">
+  <div class="card-head"><h2>{}<span>公共仓库与角色资产总览</span></h2>{vault_tag}</div>
+  <div class="grid grid-3" style="margin-bottom:14px">
+    <div class="stat-card"><div class="label">公共仓库金币 (Zen)</div><div class="value gold">{}</div></div>
+    <div class="stat-card"><div class="label">全角色背包金币合计</div><div class="value">{}</div></div>
+    <div class="stat-card"><div class="label">账号总金币资产</div><div class="value green">{}</div></div>
+  </div>"#,
+            icons::package(18),
+            format_number(ast.vault_money),
+            format_number(ast.total_char_money),
+            format_number(ast.vault_money + ast.total_char_money)
+        );
+        if !ast.jewel_counts.is_empty() {
+            body.push_str(r#"<div class="jewel-strip">"#);
+            for (jname, cnt) in &ast.jewel_counts {
+                let _ = write!(
+                    body,
+                    r#"<span class="jewel-pill"><span>{}</span><strong class="mono">×{}</strong></span>"#,
+                    esc(jname),
+                    cnt
+                );
+            }
+            body.push_str("</div>");
+        }
+        if !ast.recent_items.is_empty() {
+            let _ = write!(
+                body,
+                r#"<details style="margin-top:12px"><summary class="btn btn-sm">展开查看仓库与背包物品清单（共 {} 件）</summary><div class="table-wrapper" style="margin-top:10px"><table><thead><tr><th>存放位置</th><th>物品名称（简体中文）</th><th>强化</th><th>耐久/数量</th></tr></thead><tbody>"#,
+                ast.recent_items.len()
+            );
+            for it in &ast.recent_items {
+                let zh = item_name_zh(Some(it.group), Some(it.number), &it.raw_name, overrides);
+                let lv = if it.level > 0 { format!("+{}", it.level) } else { "-".to_string() };
+                let _ = write!(
+                    body,
+                    r#"<tr><td>{}</td><th>{}</th><td class="mono">{lv}</td><td class="mono">{:.0}</td></tr>"#,
+                    esc(&it.storage_label),
+                    esc(&zh),
+                    it.durability
+                );
+            }
+            body.push_str("</tbody></table></div></details>");
+        }
+        body.push_str("</section>");
+    }
 
     let redeem_card = if ctx.settings.allow_redeem {
         format!(
             r#"<section class="card gold">
-  <h2>{}<span>快速兑换奖励码</span></h2>
-  <p class="muted">奖励直接发放到账号 <strong>{}</strong>，进游戏打开商城按 X 自动到账。</p>
-  <form method="post" action="/redeem">
-    <input type="hidden" name="csrf" value="{}">
-    <input type="hidden" name="from" value="account">
-    <div class="field">
-      <label for="code">兑换码</label>
-      <span id="acc-code-hint" class="hint">支持 WCoinC / WCoinP / 哥布林积分兑换码，不区分大小写。</span>
-      <input type="text" id="code" name="code" required aria-describedby="acc-code-hint" data-error="acc-code-err" placeholder="例如：MU-XXXX-XXXX-XXXX" style="text-transform:uppercase;letter-spacing:1.2px">
-      <div id="acc-code-err" class="error-msg">{}<span>请输入兑换码。</span></div>
-    </div>
-    <button type="submit" class="btn btn-primary btn-block">立即兑换</button>
-  </form>
+  <h2>{}<span>快速兑换礼包 / 福利码</span></h2>
+  <p class="muted">支持商城币、游戏金币、装备与宝石组合礼包，支持一次批量输入多个兑换码，并提供<strong>兑换前物品预览与自选公共仓库/角色背包</strong>。</p>
+  <a class="btn btn-primary btn-block" href="/redeem">{}<span>进入批量预览兑换中心</span></a>
 </section>"#,
             icons::ticket(18),
-            esc(login_name),
-            esc(csrf),
-            icons::alert_circle(14)
+            icons::ticket(15)
         )
     } else {
         format!(
@@ -777,15 +936,25 @@ pub fn account_page(
     if logs.is_empty() {
         body.push_str(r#"<div class="empty">暂无兑换记录。</div>"#);
     } else {
-        body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="my-logs-cap" class="table-wrapper"><table><caption id="my-logs-cap">本账号通过门户兑换的历史记录</caption><thead><tr><th>兑换码</th><th>币种</th><th>数量</th><th>时间（北京时间）</th><th>状态</th></tr></thead><tbody>"#);
+        body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="my-logs-cap" class="table-wrapper"><table><caption id="my-logs-cap">本账号通过门户兑换的历史记录</caption><thead><tr><th>兑换码</th><th>奖励内容</th><th>发放目标</th><th>时间（北京时间）</th><th>状态</th></tr></thead><tbody>"#);
         for l in logs {
-            let sign = if l.amount >= 0 { "+" } else { "" };
+            let reward_text = if !l.reward_summary.trim().is_empty() {
+                l.reward_summary.clone()
+            } else {
+                let sign = if l.amount >= 0 { "+" } else { "" };
+                format!("{sign}{} {}", format_number(l.amount), coin_type_label(&l.coin_type))
+            };
+            let target_text = if !l.delivery_target.trim().is_empty() {
+                l.delivery_target.as_str()
+            } else {
+                "商城账号"
+            };
             let _ = write!(
                 body,
-                r#"<tr><th class="mono">{}</th><td data-label="币种">{}</td><td data-label="数量" class="mono">{sign}{}</td><td data-label="时间" class="mono">{}</td><td data-label="状态">{}</td></tr>"#,
+                r#"<tr><th class="mono">{}</th><td data-label="奖励内容">{}</td><td data-label="发放目标">{}</td><td data-label="时间" class="mono">{}</td><td data-label="状态">{}</td></tr>"#,
                 esc(&l.code_text),
-                esc(coin_type_label(&l.coin_type)),
-                format_number(l.amount),
+                esc(&reward_text),
+                esc(target_text),
                 esc(&format_utc_to_beijing(&l.created_at)),
                 status_badge_html(&l.status)
             );
@@ -808,26 +977,33 @@ pub fn redeem_page(
         format!(r#"<div class="alert alert-info">{}<span>管理员暂时关闭了兑换码功能，请稍后再试。</span></div>"#, icons::info(16))
     } else if let Some(login) = ctx.player_login {
         format!(
-            r#"<p class="muted">当前领取账号：<strong>{}</strong>（发放后进入游戏按 X 打开商城自动到账）</p>
-<form method="post" action="/redeem">
-  <input type="hidden" name="csrf" value="{}">
-  <input type="hidden" name="from" value="redeem">
+            r#"<p class="muted">当前领取账号：<strong>{}</strong> · 支持单码与批量兑换（一次最多 20 个，按换行、逗号或分号分隔），先预览物品详情再确认发放。</p>
+<div id="redeem-workbench" data-csrf="{}">
   <div class="field">
-    <label for="code">兑换码</label>
-    <span id="rdm-hint" class="hint">请粘贴或输入收到的兑换码，不区分大小写。</span>
-    <input type="text" id="code" name="code" required autocomplete="off" aria-describedby="rdm-hint" data-error="rdm-err" placeholder="例如：MU-XXXX-XXXX-XXXX" style="text-transform:uppercase;letter-spacing:1.5px;font-size:1.05rem">
-    <div id="rdm-err" class="error-msg">{}<span>请输入兑换码。</span></div>
+    <label for="redeem-codes-input">输入兑换码（支持批量粘贴，最多 20 个）</label>
+    <span class="hint">不区分大小写；重复输入将自动去重；已兑换过的码会在预览中明确提示您的兑换时间。</span>
+    <textarea id="redeem-codes-input" rows="4" placeholder="例如：&#10;MU-XXXX-XXXX-XXXX&#10;VIP-YYYY-YYYY-YYYY" style="text-transform:uppercase;letter-spacing:1px;font-family:var(--mono)"></textarea>
   </div>
-  <button type="submit" class="btn btn-primary btn-block">立即兑换</button>
-</form>
-<p class="hint" style="text-align:center;margin-top:14px"><a href="/account">前往个人中心查看资产与兑换记录</a></p>"#,
+  <div class="inline-form" style="margin-bottom:14px">
+    <button type="button" id="redeem-preview-btn" class="btn btn-primary">{}<span>校验并预览奖励</span></button>
+    <button type="button" id="redeem-clear-btn" class="btn">清空</button>
+  </div>
+  <div id="redeem-preview-panel" style="display:none"></div>
+  <div id="redeem-target-panel" class="target-panel" style="display:none"></div>
+  <div id="redeem-confirm-bar" style="display:none;margin-top:14px">
+    <button type="button" id="redeem-confirm-btn" class="btn btn-primary btn-block">{}<span>确认兑换全部有效码</span></button>
+  </div>
+  <div id="redeem-result-panel" style="display:none;margin-top:14px"></div>
+</div>
+<p class="hint" style="text-align:center;margin-top:16px"><a href="/account">前往个人中心查看仓库资产与历史兑换记录</a></p>"#,
             esc(login),
             esc(csrf.unwrap_or("")),
-            icons::alert_circle(14)
+            icons::search(15),
+            icons::check_circle(15)
         )
     } else {
         format!(
-            r#"<div class="alert alert-info">{}<span>请先登录您的游戏账号，再进行兑换码领取。</span></div>
+            r#"<div class="alert alert-info">{}<span>请先登录您的游戏账号，再进行兑换码预览与领取。</span></div>
 <div style="display:flex;gap:10px;flex-wrap:wrap">
   <a class="btn btn-primary" style="flex:1" href="/login?next=/redeem">登录游戏账号</a>
   <a class="btn" style="flex:1" href="/register">注册新账号</a>
@@ -837,17 +1013,17 @@ pub fn redeem_page(
     };
 
     let body = format!(
-        r#"<div class="card gold form-narrow">
-  <h2>{}<span>兑换码中心</span></h2>
+        r#"<div class="card gold" style="max-width:860px;margin-inline:auto">
+  <h2>{}<span>兑换码与礼包中心</span></h2>
   {alert}
   {inner}
 </div>
-<div class="card form-narrow">
-  <h3>{}<span>兑换说明</span></h3>
+<div class="card" style="max-width:860px;margin-inline:auto">
+  <h3>{}<span>兑换与防吞码安全说明</span></h3>
   <ul style="margin:0;padding-left:20px;color:var(--muted);font-size:0.9rem;display:grid;gap:6px">
-    <li>支持发放 <strong>WCoin (C)</strong>、<strong>WCoin (P)</strong> 与 <strong>哥布林积分</strong>。</li>
-    <li>通过 OpenMU 官方幂等接口发币，无需下线，下次打开游戏内商城自动到账。</li>
-    <li>若提示“待核对”，请勿重复操作，联系管理员在后台核对后一键幂等重试。</li>
+    <li>支持 <strong>WCoin (C) / WCoin (P) / 哥布林积分</strong>、<strong>游戏金币 (Zen)</strong> 与 <strong>装备 / 宝石 / 套装 / 镶嵌物品</strong>组合礼包。</li>
+    <li>包含游戏内道具或金币时，您可在确认前自选发放至<strong>「公共仓库」</strong>或<strong>「指定角色背包」</strong>（角色绑定物品将自动锁定为指定角色背包）。</li>
+    <li>确认前系统自动检测账号离线状态与 2D 网格空间碰撞；若空间不足或账号在线将直接拦截并提示，<strong>绝不消耗任何兑换码</strong>。</li>
   </ul>
 </div>"#,
         icons::ticket(18),
@@ -986,6 +1162,7 @@ pub fn character_page(
     ctx: &LayoutCtx<'_>,
     query_name: &str,
     result: Result<Option<&WebsiteCharacter>, &str>,
+    overrides: &HashMap<(String, String), String>,
 ) -> String {
     let mut body = String::new();
     match result {
@@ -1038,29 +1215,41 @@ pub fn character_page(
                     }
                     let mut opts_html = String::new();
                     if let Some(ref set_name) = it.ancient_set_name {
-                        let _ = write!(opts_html, "<li>套装：{}</li>", esc(set_name));
+                        let _ = write!(opts_html, "<li>套装：{}</li>", esc(&ancient_set_zh(set_name, overrides)));
                     }
                     for opt in &it.options {
+                        let attr_zh = opt
+                            .attribute
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .map(attribute_name_zh)
+                            .unwrap_or_default();
                         let val = match opt.value {
-                            Some(v) if v != 0.0 => format!(" {}", v),
+                            Some(v) if v != 0.0 => {
+                                if opt.aggregate.as_deref() == Some("Multiplicate") {
+                                    format!(" +{}%", ((v - 1.0) * 100.0).round() as i64)
+                                } else if v.abs() < 1.0 && v > 0.0 {
+                                    format!(" +{}%", (v * 100.0).round() as i64)
+                                } else {
+                                    format!(" +{:.0}", v)
+                                }
+                            }
                             _ => String::new(),
                         };
-                        let attr = opt.attribute.as_deref().unwrap_or("");
-                        let agg = if opt.aggregate.as_deref() == Some("Multiplicate") { " (倍率)" } else { "" };
                         let _ = write!(
                             opts_html,
-                            "<li>{}{}{}{}</li>",
+                            "<li>{}{}{}</li>",
                             esc(&option_type_zh(&opt.kind)),
-                            if attr.is_empty() { String::new() } else { format!(" · {}", esc(attr)) },
-                            esc(&val),
-                            agg
+                            if attr_zh.is_empty() { String::new() } else { format!(" · {}", esc(&attr_zh)) },
+                            esc(&val)
                         );
                     }
+                    let item_zh = item_name_zh(None, None, &it.name, overrides);
                     let _ = write!(
                         body,
                         r#"<div class="{cls}"><div class="item-slot">{}</div><div class="item-name">{}{lv}</div><div>{tags}</div>{}</div>"#,
                         esc(slot_label(it.slot)),
-                        esc(&it.name),
+                        esc(&item_zh),
                         if opts_html.is_empty() { String::new() } else { format!(r#"<ul class="item-opts">{opts_html}</ul>"#) }
                     );
                 }
@@ -1082,29 +1271,35 @@ pub fn character_page(
     layout(ctx, &body)
 }
 
-pub fn events_page(ctx: &LayoutCtx<'_>, events: Result<&[ServerEvents], &str>) -> String {
+pub fn events_page(
+    ctx: &LayoutCtx<'_>,
+    events: Result<&[ServerEvents], &str>,
+    overrides: &HashMap<(String, String), String>,
+) -> String {
     let mut body = format!(
-        r#"<div class="page-head"><div><h1>{}<span>活动预告</span></h1><p>以下时间已自动换算为北京时间（UTC+8）</p></div></div>"#,
+        r#"<div class="page-head"><div><h1>{}<span>活动预告</span></h1><p>以下时间已自动换算为北京时间（UTC+8），倒计时每秒自动刷新</p></div></div>"#,
         icons::calendar(22)
     );
     match events {
         Ok(servers) if !servers.is_empty() => {
             for (idx, sv) in servers.iter().enumerate() {
-                let _ = write!(body, r#"<section class="card"><h2>{}<span>{}</span></h2>"#, icons::server(18), esc(&sv.server_name));
+                let sname_zh = server_name_zh(&sv.server_name);
+                let _ = write!(body, r#"<section class="card"><h2>{}<span>{}</span></h2>"#, icons::server(18), esc(&sname_zh));
                 if sv.events.is_empty() {
                     body.push_str(r#"<div class="empty">该线路暂无定时活动。</div>"#);
                 } else {
                     let _ = write!(
                         body,
                         r#"<div tabindex="0" role="region" aria-labelledby="ev-cap-{idx}" class="table-wrapper"><table><caption id="ev-cap-{idx}">{} 定时活动排期</caption><thead><tr><th>活动名称</th><th>下次开启时间（北京时间）</th><th>倒计时</th></tr></thead><tbody>"#,
-                        esc(&sv.server_name)
+                        esc(&sname_zh)
                     );
                     for ev in &sv.events {
                         let _ = write!(
                             body,
-                            r#"<tr><th>{}</th><td data-label="开启时间" class="mono">{}</td><td data-label="倒计时"><span class="badge badge-amber">{}</span></td></tr>"#,
-                            esc(&event_name_zh(&ev.name)),
+                            r#"<tr><th>{}</th><td data-label="开启时间" class="mono">{}</td><td data-label="倒计时"><span class="badge badge-amber" data-countdown-utc="{}">{}</span></td></tr>"#,
+                            esc(&event_name_zh_with(&ev.name, overrides)),
                             esc(&format_utc_to_beijing(&ev.next_start_utc)),
+                            esc(&ev.next_start_utc),
                             esc(&format_countdown(&ev.next_start_utc))
                         );
                     }
@@ -2792,4 +2987,125 @@ pub fn admin_character_edit_page(
     );
 
     admin_layout(ctx, &body)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_settings() -> EffectiveSettings {
+        EffectiveSettings {
+            site_title: "奇迹世界 MU".to_string(),
+            game_domain: "secret-mu-host.internal".to_string(),
+            game_port: 55901,
+            client_download_url: None,
+            client_version: "Season 6 Episode 3".to_string(),
+            banner_notice: None,
+            allow_registration: true,
+            allow_redeem: true,
+            register_closed_message: String::new(),
+            allow_stat_reset: true,
+            daily_stat_reset_limit: 3,
+            stat_reset_fee_type: "free".to_string(),
+            stat_reset_fee_amount: 0,
+            allow_batch_add_stats: true,
+            allow_self_unstuck: true,
+            allow_self_clear_pk: true,
+            clear_pk_fee_type: "free".to_string(),
+            clear_pk_fee_amount: 0,
+            live_map_refresh_secs: 30,
+            show_home_highlights: true,
+        }
+    }
+
+    #[test]
+    fn player_pages_never_render_game_domain_or_port() {
+        let settings = test_settings();
+        let ctx = LayoutCtx {
+            settings: &settings,
+            active: "home",
+            player_login: Some("hero"),
+            player_csrf: Some("csrf123"),
+            title: "首页",
+        };
+        let status = ServerStatus {
+            players: 42,
+            servers: vec![GameServerStatus {
+                id: 0,
+                name: "GameServer 1".to_string(),
+                is_online: true,
+                players: 42,
+                maximum_players: 300,
+            }],
+        };
+        let events = vec![ServerEvents {
+            server_id: 0,
+            server_name: "GameServer 1".to_string(),
+            events: vec![ScheduledEvent {
+                id: "1".to_string(),
+                name: "BloodCastleStartPlugIn".to_string(),
+                next_start_utc: "2026-12-22T12:00:00Z".to_string(),
+            }],
+        }];
+        let mg = MiniGameRanking {
+            mini_game_type: None,
+            available_types: vec![],
+            days: None,
+            entries: vec![],
+        };
+
+        let ov = HashMap::new();
+        let pages = [
+            ("home", home_page(&ctx, Ok(&status), Ok(&events), &[], &[], None, &ov)),
+            ("redeem", redeem_page(&ctx, Some("csrf123"), None, None)),
+            ("events", events_page(&ctx, Ok(&events), &ov)),
+            ("ranking", ranking_page(&ctx, "level", None, Ok(&[]), None, None, Ok(&mg))),
+            ("account", account_page(&ctx, "csrf123", "hero", None, None, None, None, false, &[], &ov, None, None)),
+        ];
+
+        for (name, html) in pages {
+            assert!(
+                !html.contains("secret-mu-host.internal"),
+                "page `{name}` leaked game_domain"
+            );
+            assert!(
+                !html.contains("55901"),
+                "page `{name}` leaked game_port"
+            );
+        }
+    }
+
+    #[test]
+    fn events_page_renders_chinese_for_openmu_plugin_names() {
+        let settings = test_settings();
+        let ctx = LayoutCtx {
+            settings: &settings,
+            active: "events",
+            player_login: None,
+            player_csrf: None,
+            title: "活动预告",
+        };
+        let events = vec![ServerEvents {
+            server_id: 0,
+            server_name: "GameServer 1".to_string(),
+            events: vec![
+                ScheduledEvent {
+                    id: "1".to_string(),
+                    name: "BloodCastleStartPlugIn".to_string(),
+                    next_start_utc: "2026-12-22T12:00:00Z".to_string(),
+                },
+                ScheduledEvent {
+                    id: "2".to_string(),
+                    name: "ChaosCastleStartPlugIn".to_string(),
+                    next_start_utc: "2026-12-22T13:00:00Z".to_string(),
+                },
+            ],
+        }];
+        let html = events_page(&ctx, Ok(&events), &HashMap::new());
+        assert!(html.contains("血色城堡"), "missing Chinese translation for BloodCastle");
+        assert!(html.contains("赤色要塞"), "missing Chinese translation for ChaosCastle");
+        assert!(!html.contains("BloodCastleStartPlugIn"), "leaked raw plugin name");
+        assert!(!html.contains("ChaosCastleStartPlugIn"), "leaked raw plugin name");
+    }
 }
