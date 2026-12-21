@@ -6,10 +6,12 @@ mod handlers;
 mod i18n;
 mod i18n_data;
 mod icons;
+mod live_map;
 mod openmu;
 mod pg;
 mod redeem;
 mod security;
+mod snapshots;
 mod stats;
 mod views;
 
