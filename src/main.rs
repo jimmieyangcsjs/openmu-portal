@@ -8,6 +8,7 @@ mod icons;
 mod openmu;
 mod pg;
 mod security;
+mod stats;
 mod views;
 
 use axum::http::header;
