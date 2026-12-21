@@ -9,9 +9,39 @@ pub struct OpenMuClient {
     http: Client,
     api_base: String,
     root_url: String,
+    mcp_url: Option<String>,
     api_key: String,
     cashshop_key: Option<String>,
     operator_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct OperatorServerStatus {
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub players: i64,
+    #[serde(default)]
+    pub players_list: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[allow(dead_code)]
+pub struct McpLivePlayer {
+    pub account: String,
+    #[serde(default)]
+    pub server_id: i32,
+    #[serde(default)]
+    pub live_data_available: bool,
+    pub character: Option<String>,
+    pub map: Option<i32>,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub level: Option<i32>,
+    pub guild_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -286,10 +316,15 @@ impl OpenMuClient {
             http,
             api_base: cfg.openmu_api_base.clone(),
             root_url: cfg.openmu_root_url.clone(),
+            mcp_url: cfg.openmu_mcp_url.clone(),
             api_key: cfg.openmu_api_key.clone(),
             cashshop_key: cfg.openmu_cashshop_key.clone(),
             operator_key: cfg.openmu_operator_key.clone(),
         })
+    }
+
+    pub fn has_mcp_url(&self) -> bool {
+        self.mcp_url.is_some() && self.operator_key.is_some()
     }
 
     pub fn has_cashshop_balance_key(&self) -> bool {
@@ -693,6 +728,137 @@ impl OpenMuClient {
         let body = resp.json::<DisconnectResp>().await.ok();
         Ok(body.map(|b| b.disconnected).unwrap_or(true))
     }
+
+    /// 使用 CashShop 密钥进行发放或扣除（支持负额扣费与正额退款）
+    pub async fn cash_shop_adjust_coins(
+        &self,
+        login_name: &str,
+        coin_type: &str,
+        signed_amount: i32,
+        reason: &str,
+        reference: &str,
+    ) -> GrantOutcome {
+        let Some(ref key) = self.cashshop_key else {
+            return GrantOutcome::Rejected("未配置 OPENMU_CASHSHOP_KEY，无法执行商城币扣费/调整。".to_string());
+        };
+        let encoded = urlencoding::encode(login_name);
+        let url = format!("{}/api/accounts/{encoded}/cash-shop/grants", self.root_url);
+        let resp = match self
+            .http
+            .post(url)
+            .header("X-Api-Key", key)
+            .json(&GrantPayload {
+                coin_type,
+                amount: signed_amount,
+                reason,
+                reference,
+            })
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return GrantOutcome::Uncertain(format!("请求 OpenMU CashShop 超时：{e}")),
+        };
+        match resp.status() {
+            StatusCode::CREATED => {
+                let info = resp.json::<CashShopGrantInfo>().await.ok();
+                GrantOutcome::Granted(info.map(|i| i.id))
+            }
+            StatusCode::OK => {
+                let info = resp.json::<CashShopGrantInfo>().await.ok();
+                GrantOutcome::AlreadyGranted(info.map(|i| i.id))
+            }
+            StatusCode::NOT_FOUND => GrantOutcome::Rejected("未找到对应的游戏账号。".to_string()),
+            StatusCode::BAD_REQUEST => GrantOutcome::Rejected("扣费/调整参数无效。".to_string()),
+            StatusCode::CONFLICT => GrantOutcome::Rejected("流水号冲突。".to_string()),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                GrantOutcome::Rejected("CashShop API 密钥无效或缺少权限。".to_string())
+            }
+            s if s.is_server_error() => {
+                GrantOutcome::Uncertain(format!("OpenMU 服务端异常 ({})", s.as_u16()))
+            }
+            s => GrantOutcome::Rejected(format_http_err("调整商城币", s)),
+        }
+    }
+
+    /// Operator/Viewer 密钥调用 OpenMU `/api/status`，返回实时在线角色名名单 `playersList`
+    pub async fn operator_server_status(&self) -> Result<OperatorServerStatus, String> {
+        let Some(ref key) = self.operator_key else {
+            return Err("未配置 OPENMU_OPERATOR_KEY。".to_string());
+        };
+        let url = format!("{}/api/status", self.root_url);
+        let resp = self
+            .http
+            .get(url)
+            .header("X-Api-Key", key)
+            .send()
+            .await
+            .map_err(|e| format!("读取在线名单失败：{e}"))?;
+        if !resp.status().is_success() {
+            return Err(format_http_err("读取在线名单", resp.status()));
+        }
+        resp.json::<OperatorServerStatus>()
+            .await
+            .map_err(|e| format!("解析在线名单失败：{e}"))
+    }
+
+    /// 可选高精度通道：当 OpenMU 开启 MCP (`OPENMU_MCP_ENABLED=true`) 时，调用 `players_list` 读取内存实时坐标
+    pub async fn mcp_list_live_players(&self) -> Result<Vec<McpLivePlayer>, String> {
+        let Some(ref mcp_url) = self.mcp_url else {
+            return Err("未启用 OPENMU_MCP_URL。".to_string());
+        };
+        let Some(ref key) = self.operator_key else {
+            return Err("未配置 OPENMU_OPERATOR_KEY。".to_string());
+        };
+        let payload = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "players_list",
+                "arguments": { "offset": 0, "limit": 200 }
+            }
+        });
+        let resp = self
+            .http
+            .post(mcp_url)
+            .header("X-Api-Key", key)
+            .header("Accept", "application/json, text/event-stream")
+            .json(&payload)
+            .send()
+            .await
+            .map_err(|e| format!("连接 OpenMU MCP 失败：{e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("OpenMU MCP 返回 HTTP {}", resp.status().as_u16()));
+        }
+        let raw = resp
+            .text()
+            .await
+            .map_err(|e| format!("读取 MCP 响应失败：{e}"))?;
+        parse_mcp_players_response(&raw)
+    }
+}
+
+pub fn parse_mcp_players_response(raw: &str) -> Result<Vec<McpLivePlayer>, String> {
+    // 兼容纯 JSON 或 SSE `data: {...}`
+    let json_slice = raw
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("data:").map(str::trim))
+        .unwrap_or(raw.trim());
+    let val: serde_json::Value =
+        serde_json::from_str(json_slice).map_err(|e| format!("解析 MCP JSON 失败：{e}"))?;
+    let items_val = val
+        .pointer("/result/structuredContent/items")
+        .or_else(|| val.pointer("/result/items"))
+        .cloned()
+        .or_else(|| {
+            val.pointer("/result/content/0/text")
+                .and_then(|t| t.as_str())
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+                .and_then(|inner| inner.get("items").cloned())
+        })
+        .unwrap_or_else(|| serde_json::Value::Array(vec![]));
+    serde_json::from_value(items_val).map_err(|e| format!("解析 MCP 在线玩家列表失败：{e}"))
 }
 
 fn format_http_err(action: &str, status: StatusCode) -> String {
@@ -701,5 +867,35 @@ fn format_http_err(action: &str, status: StatusCode) -> String {
         StatusCode::FORBIDDEN => format!("{action}失败：API 密钥缺少对应权限（403）"),
         StatusCode::NOT_FOUND => format!("{action}失败：OpenMU 未提供该接口（404，请升级镜像至含 WebManager 的最新版本）"),
         s => format!("{action}失败：HTTP {}", s.as_u16()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_openmu_mcp_players_list_and_operator_status() {
+        let status_json = r#"{"state":"Online","players":2,"playersList":["KnightA","ElfB"]}"#;
+        let st: OperatorServerStatus = serde_json::from_str(status_json).unwrap();
+        assert_eq!(st.players, 2);
+        assert_eq!(st.players_list, vec!["KnightA", "ElfB"]);
+
+        let mcp_json = r#"{
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "structuredContent": {
+                    "items": [
+                        {"account":"acc1","serverId":0,"liveDataAvailable":true,"character":"KnightA","map":0,"x":125,"y":130,"level":380,"guildId":null}
+                    ]
+                }
+            }
+        }"#;
+        let live = parse_mcp_players_response(mcp_json).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].character.as_deref(), Some("KnightA"));
+        assert_eq!(live[0].map, Some(0));
+        assert_eq!(live[0].x, Some(125));
     }
 }
