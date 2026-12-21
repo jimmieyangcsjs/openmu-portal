@@ -2,6 +2,7 @@ mod config;
 mod db;
 mod handlers;
 mod i18n;
+mod i18n_data;
 mod icons;
 mod openmu;
 mod pg;

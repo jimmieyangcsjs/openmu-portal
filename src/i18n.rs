@@ -1,4 +1,7 @@
 use chrono::{DateTime, FixedOffset, Utc};
+use std::collections::HashMap;
+
+use crate::i18n_data;
 
 pub fn beijing_offset() -> FixedOffset {
     FixedOffset::east_opt(8 * 3600).expect("valid UTC+8 offset")
@@ -169,9 +172,16 @@ pub fn class_filter_options() -> &'static [(u8, &'static str)] {
 }
 
 pub fn map_name_zh(map_name: Option<&str>) -> String {
+    map_name_zh_with(map_name, &HashMap::new())
+}
+
+pub fn map_name_zh_with(map_name: Option<&str>, overrides: &HashMap<(String, String), String>) -> String {
     let Some(name) = map_name else {
         return "未知地图".to_string();
     };
+    if let Some(ov) = overrides.get(&("map".to_string(), name.to_string())) {
+        return ov.clone();
+    }
     let mapped = match name {
         "Lorencia" => "勇者大陆",
         "Dungeon" => "地下城",
@@ -189,18 +199,37 @@ pub fn map_name_zh(map_name: Option<&str>) -> String {
         "Kanturu" => "坎特鲁",
         "Kanturu Ruins" => "坎特鲁废墟",
         "Kanturu Remain" => "坎特鲁遗址",
-        "Refuge" => "巴尔卡斯避难所",
-        "Barracks" => "巴尔卡斯兵营",
+        "Kanturu Relics" => "坎特鲁遗迹",
+        "Refuge" | "Balgass Refuge" => "巴尔卡斯避难所",
+        "Barracks" | "Balgass Barracks" => "巴尔卡斯兵营",
         "Swamp of Calmness" => "安宁池",
         "LaCleon" | "Raklion" => "冰霜之城",
-        "Raklion Boss" => "冰霜巨蛛巢穴",
-        "Santa's Village" => "圣诞村",
+        "Raklion Boss" | "Hatchery" => "冰霜巨蛛巢穴",
+        "Santa's Village" | "Santa Village" => "圣诞村",
         "Vulcanus" => "火山",
         "Loren Market" => "罗兰市场",
         "Karutan 1" => "卡伦特 1",
         "Karutan 2" => "卡伦特 2",
         "Valley of Loren" => "罗兰峡谷",
         "Land of Trials" => "魔炼之地",
+        "Kalima 1" => "卡利玛神庙 1",
+        "Kalima 2" => "卡利玛神庙 2",
+        "Kalima 3" => "卡利玛神庙 3",
+        "Kalima 4" => "卡利玛神庙 4",
+        "Kalima 5" => "卡利玛神庙 5",
+        "Kalima 6" => "卡利玛神庙 6",
+        "Kalima 7" => "失落的卡利玛 7",
+        "Duel Arena" => "决斗竞技场",
+        s if s.starts_with("Blood Castle") => return s.replace("Blood Castle", "血色城堡"),
+        s if s.starts_with("Devil Square") => return s.replace("Devil Square", "恶魔广场"),
+        s if s.starts_with("Chaos Castle") => return s.replace("Chaos Castle", "赤色要塞"),
+        s if s.starts_with("Illusion Temple") => return s.replace("Illusion Temple", "幻影寺院"),
+        s if s.starts_with("Doppelganger") || s.starts_with("Double Goer") => {
+            return s
+                .replace("Doppelganger", "生魂广场")
+                .replace("Double Goer", "生魂广场")
+        }
+        s if s.starts_with("Imperial Guardian") => return s.replace("Imperial Guardian", "帝国要塞"),
         _ => return name.to_string(),
     };
     mapped.to_string()
@@ -212,41 +241,87 @@ pub fn mini_game_label(kind: &str) -> String {
         "DevilSquare" => "恶魔广场".to_string(),
         "ChaosCastle" => "赤色要塞".to_string(),
         "IllusionTemple" => "幻影寺院".to_string(),
-        "DoubleGoer" | "DoppelGanger" => "生魂广场".to_string(),
+        "DoubleGoer" | "DoppelGanger" | "Doppelganger" => "生魂广场".to_string(),
         "ImperialGuardian" => "帝国要塞".to_string(),
         other => other.to_string(),
     }
 }
 
 pub fn event_name_zh(name: &str) -> String {
-    let lower = name.to_ascii_lowercase();
-    if lower.contains("blood castle") {
-        "血色城堡".to_string()
-    } else if lower.contains("devil square") {
-        "恶魔广场".to_string()
-    } else if lower.contains("chaos castle") {
-        "赤色要塞".to_string()
-    } else if lower.contains("illusion temple") {
-        "幻影寺院".to_string()
-    } else if lower.contains("white wizard") {
-        "白巫师入侵".to_string()
-    } else if lower.contains("red dragon") {
-        "火龙王入侵".to_string()
-    } else if lower.contains("golden") {
-        "黄金部队入侵".to_string()
-    } else if lower.contains("happy hour") {
-        "双倍经验欢乐时光".to_string()
-    } else if lower.contains("crywolf") {
-        "狼魂要塞攻防战".to_string()
-    } else if lower.contains("castle siege") {
-        "罗兰攻城战".to_string()
-    } else if lower.contains("kanturu") {
-        "坎特鲁噩梦塔".to_string()
-    } else if lower.contains("raklion") || lower.contains("selupan") {
-        "冰霜巨蛛事件".to_string()
-    } else {
-        name.to_string()
+    event_name_zh_with(name, &HashMap::new())
+}
+
+pub fn event_name_zh_with(name: &str, overrides: &HashMap<(String, String), String>) -> String {
+    if let Some(ov) = overrides.get(&("event".to_string(), name.to_string())) {
+        return ov.clone();
     }
+    if let Some(zh) = i18n_data::lookup_event_zh(name) {
+        return zh.to_string();
+    }
+    name.to_string()
+}
+
+pub fn server_name_zh(name: &str) -> String {
+    let trimmed = name.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("gameserver") {
+        let num_str = rest.trim().trim_start_matches('#').trim();
+        if let Ok(idx) = num_str.parse::<i32>() {
+            return format!("游戏 {} 线", idx + 1);
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("game server") {
+        let num_str = rest.trim().trim_start_matches('#').trim();
+        if let Ok(idx) = num_str.parse::<i32>() {
+            return format!("游戏 {} 线", idx + 1);
+        }
+    }
+    trimmed.to_string()
+}
+
+pub fn item_group_zh(group: i16) -> &'static str {
+    i18n_data::item_group_label(group)
+}
+
+pub fn item_name_zh(
+    group: Option<i16>,
+    number: Option<i16>,
+    raw_name: &str,
+    overrides: &HashMap<(String, String), String>,
+) -> String {
+    if let (Some(g), Some(n)) = (group, number) {
+        let key = format!("{g}:{n}");
+        if let Some(ov) = overrides.get(&("item".to_string(), key)) {
+            return ov.clone();
+        }
+        if let Some(zh) = i18n_data::lookup_item_by_id(g, n) {
+            return zh.to_string();
+        }
+    }
+    if let Some(ov) = overrides.get(&("item".to_string(), raw_name.to_string())) {
+        return ov.clone();
+    }
+    if let Some(zh) = i18n_data::lookup_item_by_name(raw_name) {
+        return zh.to_string();
+    }
+    raw_name.to_string()
+}
+
+pub fn ancient_set_zh(name: &str, overrides: &HashMap<(String, String), String>) -> String {
+    if let Some(ov) = overrides.get(&("ancient".to_string(), name.to_string())) {
+        return ov.clone();
+    }
+    if let Some(zh) = i18n_data::lookup_ancient_set(name) {
+        return zh.to_string();
+    }
+    name.to_string()
+}
+
+pub fn attribute_name_zh(name: &str) -> String {
+    if let Some(zh) = i18n_data::lookup_attribute_zh(name) {
+        return zh.to_string();
+    }
+    name.to_string()
 }
 
 pub fn slot_label(slot: i32) -> &'static str {
@@ -281,13 +356,76 @@ pub fn option_type_zh(t: &str) -> String {
     match t {
         "Option" => "追加属性".to_string(),
         "Excellent Option" => "卓越属性".to_string(),
-        "Ancient Option" | "Ancient Bonus" => "套装属性".to_string(),
+        "Ancient Option" | "Ancient Bonus" | "Ancient Bonus Option" => "套装属性".to_string(),
         "Wing Option" => "翅膀属性".to_string(),
         "Socket Option" => "荧光镶嵌".to_string(),
+        "Socket Bonus Option" => "荧光套装奖励".to_string(),
         "Socket Seed Sphere" => "莹之石属性".to_string(),
-        "Harmony Option" => "再生强化".to_string(),
+        "Harmony Option" | "Jewel of Harmony Option" => "再生强化".to_string(),
         "Guardian Option" => "380级强化".to_string(),
         "Luck (Critical Damage Chance 5%)" => "幸运（会心一击率 +5%）".to_string(),
+        "Blue Fenrir Option" => "蓝炎狼兽属性（防御增强）".to_string(),
+        "Black Fenrir Option" => "黑炎狼兽属性（攻击增强）".to_string(),
+        "Gold Fenrir Option" => "金炎狼兽属性（全能增强）".to_string(),
+        "Dark Horse Option" => "黑王马属性".to_string(),
         other => other.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn event_names_match_openmu_plugin_resources() {
+        let cases = [
+            ("BloodCastleStartPlugIn", "血色城堡"),
+            ("DevilSquareStartPlugIn", "恶魔广场"),
+            ("ChaosCastleStartPlugIn", "赤色要塞"),
+            ("IllusionTempleStartPlugIn", "幻影寺院"),
+            ("KanturuStartPlugIn", "坎特鲁噩梦塔"),
+            ("Golden Invasion", "黄金部队入侵"),
+            ("Red Dragon Invasion", "火龙王入侵"),
+            ("White Wizard Invasion", "白巫师入侵"),
+            ("Happy Hour", "双倍经验欢乐时光"),
+            ("Wandering Merchants", "流浪商人来访"),
+            ("Moss Merchant", "莫斯神秘商人"),
+            ("Raklion Event", "冰霜巨蛛事件"),
+            ("Crywolf Event", "狼魂要塞攻防战"),
+            ("Castle Siege", "罗兰攻城战"),
+            ("Doppelganger event", "生魂广场"),
+            ("Imperial Guardian event", "帝国要塞"),
+            ("Skeleton King Invasion", "骷髅王入侵"),
+            ("Loren Deep Event", "罗兰峡谷深处事件"),
+            ("Medusa", "美杜莎入侵"),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(event_name_zh(raw), expected, "event mismatch for {raw}");
+        }
+        assert_eq!(server_name_zh("GameServer 0"), "游戏 1 线");
+        assert_eq!(server_name_zh("GameServer 1"), "游戏 2 线");
+    }
+
+    #[test]
+    fn item_and_option_translations_and_override_precedence() {
+        let empty = HashMap::new();
+        assert_eq!(item_group_zh(0), "剑类武器");
+        assert_eq!(item_group_zh(14), "宝石/药水/宝箱");
+        assert_eq!(item_name_zh(Some(14), Some(13), "Jewel of Bless", &empty), "祝福宝石");
+        assert_eq!(item_name_zh(Some(14), Some(14), "Jewel of Soul", &empty), "灵魂宝石");
+        assert_eq!(item_name_zh(Some(12), Some(15), "Jewel of Chaos", &empty), "玛雅之石");
+        assert_eq!(item_name_zh(Some(12), Some(36), "Wing of Storm", &empty), "暴风之翼");
+        assert_eq!(option_type_zh("Jewel of Harmony Option"), "再生强化");
+        assert_eq!(option_type_zh("Socket Bonus Option"), "荧光套装奖励");
+        assert_eq!(attribute_name_zh("Maximum Health"), "最大生命值");
+        assert_eq!(attribute_name_zh("Excellent Damage Chance"), "卓越一击概率");
+        assert_eq!(ancient_set_zh("Hyon", &empty), "汉斯");
+
+        let mut overrides = HashMap::new();
+        overrides.insert(("item".to_string(), "14:13".to_string()), "至尊祝福宝石".to_string());
+        overrides.insert(("event".to_string(), "BloodCastleStartPlugIn".to_string()), "血色城堡（活动版）".to_string());
+        assert_eq!(item_name_zh(Some(14), Some(13), "Jewel of Bless", &overrides), "至尊祝福宝石");
+        assert_eq!(event_name_zh_with("BloodCastleStartPlugIn", &overrides), "血色城堡（活动版）");
     }
 }
