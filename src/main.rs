@@ -8,6 +8,7 @@ mod i18n_data;
 mod icons;
 mod openmu;
 mod pg;
+mod redeem;
 mod security;
 mod stats;
 mod views;
