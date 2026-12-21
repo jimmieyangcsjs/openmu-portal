@@ -16,11 +16,15 @@ pub struct Db {
 }
 
 #[derive(Debug, Clone, FromRow)]
+#[allow(dead_code)]
 pub struct RedeemCodeRow {
     pub id: i64,
     pub code: String,
     pub coin_type: String,
     pub amount: i64,
+    pub reward_kind: String,
+    pub reward_payload: String,
+    pub template_id: Option<i64>,
     pub max_uses: i64,
     pub used_count: i64,
     pub per_account_once: i64,
@@ -39,12 +43,140 @@ pub struct RedeemLogRow {
     pub login_name: String,
     pub coin_type: String,
     pub amount: i64,
+    pub reward_summary: String,
+    pub reward_payload: String,
+    pub delivery_target: String,
+    pub items_delivered: i64,
+    pub coin_progress_json: String,
     pub reference: String,
     pub grant_id: Option<String>,
     pub status: String,
     pub error_message: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+#[allow(dead_code)]
+pub struct RewardTemplateRow {
+    pub id: i64,
+    pub name: String,
+    pub description: String,
+    pub reward_payload: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+#[allow(dead_code)]
+pub struct I18nOverrideRow {
+    pub id: i64,
+    pub category: String,
+    pub source_key: String,
+    pub zh_label: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+#[allow(dead_code)]
+pub struct StatPresetRow {
+    pub id: i64,
+    pub login_name: String,
+    pub character_id: String,
+    pub name: String,
+    pub note: String,
+    pub strength: i32,
+    pub agility: i32,
+    pub vitality: i32,
+    pub energy: i32,
+    pub leadership: i32,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+#[allow(dead_code)]
+pub struct CharacterSnapshotRow {
+    pub id: i64,
+    pub login_name: String,
+    pub character_id: String,
+    pub character_name: String,
+    pub captured_at: String,
+    pub level: i32,
+    pub master_level: i32,
+    pub resets: i32,
+    pub experience: i64,
+    pub master_experience: i64,
+    pub inventory_money: i64,
+    pub vault_money: i64,
+    pub w_coin_c: i32,
+    pub w_coin_p: i32,
+    pub goblin_points: i32,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewCharacterSnapshot {
+    pub login_name: String,
+    pub character_id: String,
+    pub character_name: String,
+    pub level: i32,
+    pub master_level: i32,
+    pub resets: i32,
+    pub experience: i64,
+    pub master_experience: i64,
+    pub inventory_money: i64,
+    pub vault_money: i64,
+    pub w_coin_c: i32,
+    pub w_coin_p: i32,
+    pub goblin_points: i32,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct BatchSummaryRow {
+    pub note: String,
+    pub coin_type: String,
+    pub reward_kind: String,
+    pub sample_payload: String,
+    pub sample_amount: i64,
+    pub total_codes: i64,
+    pub total_max_uses: i64,
+    pub total_used: i64,
+    pub active_codes: i64,
+    pub latest_created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CodeInspectResult {
+    pub code: Option<RedeemCodeRow>,
+    pub already_used_at: Option<String>,
+}
+
+pub struct CreateBundleBatchParams {
+    pub reward_kind: String,
+    pub coin_type: String,
+    pub amount: i64,
+    pub reward_payload: String,
+    pub template_id: Option<i64>,
+    pub quantity: usize,
+    pub max_uses: i64,
+    pub per_account_once: bool,
+    pub prefix: String,
+    pub expires_days: Option<i64>,
+    pub note: String,
+}
+
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+pub struct RedeemReservationV2 {
+    pub log_id: i64,
+    pub code_id: i64,
+    pub code_text: String,
+    pub coin_type: String,
+    pub amount: i64,
+    pub reward_kind: String,
+    pub reward_payload: String,
+    pub note: String,
+    pub reference: String,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -82,6 +214,18 @@ pub struct EffectiveSettings {
     pub allow_registration: bool,
     pub allow_redeem: bool,
     pub register_closed_message: String,
+    // B4 玩家自助服务与实时监控规则
+    pub allow_stat_reset: bool,
+    pub daily_stat_reset_limit: i32,
+    pub stat_reset_fee_type: String,
+    pub stat_reset_fee_amount: i32,
+    pub allow_batch_add_stats: bool,
+    pub allow_self_unstuck: bool,
+    pub allow_self_clear_pk: bool,
+    pub clear_pk_fee_type: String,
+    pub clear_pk_fee_amount: i32,
+    pub live_map_refresh_secs: i32,
+    pub show_home_highlights: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -198,8 +342,11 @@ impl Db {
             CREATE TABLE IF NOT EXISTS redeem_codes (
                 id               INTEGER PRIMARY KEY AUTOINCREMENT,
                 code             TEXT    NOT NULL UNIQUE,
-                coin_type        TEXT    NOT NULL CHECK (coin_type IN ('WCoinC', 'WCoinP', 'GoblinPoints')),
-                amount           INTEGER NOT NULL CHECK (amount > 0),
+                coin_type        TEXT    NOT NULL DEFAULT 'WCoinC',
+                amount           INTEGER NOT NULL DEFAULT 0 CHECK (amount >= 0),
+                reward_kind      TEXT    NOT NULL DEFAULT 'coin',
+                reward_payload   TEXT    NOT NULL DEFAULT '',
+                template_id      INTEGER,
                 max_uses         INTEGER NOT NULL DEFAULT 1 CHECK (max_uses > 0),
                 used_count       INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
                 per_account_once INTEGER NOT NULL DEFAULT 1 CHECK (per_account_once IN (0, 1)),
@@ -214,27 +361,119 @@ impl Db {
         .await
         .map_err(|e| format!("初始化 redeem_codes 表失败: {e}"))?;
 
+        // 兼容旧库：若旧 redeem_codes 缺少 reward_kind（且带有旧严格 CHECK 约束），执行无损重建迁移
+        let code_cols: Vec<(i64, String)> = sqlx::query_as("SELECT cid, name FROM pragma_table_info('redeem_codes')")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("检查 redeem_codes 列失败: {e}"))?;
+        let has_reward_kind = code_cols.iter().any(|(_, n)| n == "reward_kind");
+        if !has_reward_kind {
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut tx = self
+                .pool
+                .begin_with("BEGIN IMMEDIATE")
+                .await
+                .map_err(|e| format!("开启 redeem_codes 迁移事务失败: {e}"))?;
+            sqlx::query(
+                r#"
+                CREATE TABLE redeem_codes_v2 (
+                    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                    code             TEXT    NOT NULL UNIQUE,
+                    coin_type        TEXT    NOT NULL DEFAULT 'WCoinC',
+                    amount           INTEGER NOT NULL DEFAULT 0 CHECK (amount >= 0),
+                    reward_kind      TEXT    NOT NULL DEFAULT 'coin',
+                    reward_payload   TEXT    NOT NULL DEFAULT '',
+                    template_id      INTEGER,
+                    max_uses         INTEGER NOT NULL DEFAULT 1 CHECK (max_uses > 0),
+                    used_count       INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
+                    per_account_once INTEGER NOT NULL DEFAULT 1 CHECK (per_account_once IN (0, 1)),
+                    note             TEXT    NOT NULL DEFAULT '',
+                    enabled          INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+                    expires_at       TEXT,
+                    created_at       TEXT    NOT NULL
+                );
+                "#,
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("创建 redeem_codes_v2 失败: {e}"))?;
+            sqlx::query(
+                r#"
+                INSERT INTO redeem_codes_v2
+                    (id, code, coin_type, amount, reward_kind, reward_payload, template_id, max_uses, used_count, per_account_once, note, enabled, expires_at, created_at)
+                SELECT id, code, coin_type, amount, 'coin', '', NULL, max_uses, used_count, per_account_once, note, enabled, expires_at, created_at
+                FROM redeem_codes;
+                "#,
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("迁移 redeem_codes 数据失败: {e}"))?;
+            sqlx::query("DROP TABLE redeem_codes")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("替换旧 redeem_codes 表失败: {e}"))?;
+            sqlx::query("ALTER TABLE redeem_codes_v2 RENAME TO redeem_codes")
+                .execute(&mut *tx)
+                .await
+                .map_err(|e| format!("重命名 redeem_codes_v2 失败: {e}"))?;
+            tx.commit()
+                .await
+                .map_err(|e| format!("提交 redeem_codes 迁移失败: {e}"))?;
+            sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+
         sqlx::query(
             r#"
             CREATE TABLE IF NOT EXISTS redeem_logs (
-                id            INTEGER PRIMARY KEY AUTOINCREMENT,
-                code_id       INTEGER REFERENCES redeem_codes(id) ON DELETE SET NULL,
-                code_text     TEXT    NOT NULL,
-                login_name    TEXT    NOT NULL,
-                coin_type     TEXT    NOT NULL,
-                amount        INTEGER NOT NULL,
-                reference     TEXT    NOT NULL UNIQUE,
-                grant_id      TEXT,
-                status        TEXT    NOT NULL CHECK (status IN ('pending', 'succeeded', 'uncertain', 'failed')),
-                error_message TEXT,
-                created_at    TEXT    NOT NULL,
-                updated_at    TEXT    NOT NULL
+                id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                code_id            INTEGER REFERENCES redeem_codes(id) ON DELETE SET NULL,
+                code_text          TEXT    NOT NULL,
+                login_name         TEXT    NOT NULL,
+                coin_type          TEXT    NOT NULL,
+                amount             INTEGER NOT NULL,
+                reward_summary     TEXT    NOT NULL DEFAULT '',
+                reward_payload     TEXT    NOT NULL DEFAULT '',
+                delivery_target    TEXT    NOT NULL DEFAULT 'cashshop',
+                items_delivered    INTEGER NOT NULL DEFAULT 0,
+                coin_progress_json TEXT    NOT NULL DEFAULT '',
+                reference          TEXT    NOT NULL UNIQUE,
+                grant_id           TEXT,
+                status             TEXT    NOT NULL CHECK (status IN ('pending', 'succeeded', 'uncertain', 'failed')),
+                error_message      TEXT,
+                created_at         TEXT    NOT NULL,
+                updated_at         TEXT    NOT NULL
             );
             "#,
         )
         .execute(&self.pool)
         .await
         .map_err(|e| format!("初始化 redeem_logs 表失败: {e}"))?;
+
+        let log_cols: Vec<(i64, String)> = sqlx::query_as("SELECT cid, name FROM pragma_table_info('redeem_logs')")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| format!("检查 redeem_logs 列失败: {e}"))?;
+        let has_col = |name: &str| log_cols.iter().any(|(_, n)| n == name);
+        for (col, ddl) in [
+            ("reward_summary", "ALTER TABLE redeem_logs ADD COLUMN reward_summary TEXT NOT NULL DEFAULT ''"),
+            ("reward_payload", "ALTER TABLE redeem_logs ADD COLUMN reward_payload TEXT NOT NULL DEFAULT ''"),
+            ("delivery_target", "ALTER TABLE redeem_logs ADD COLUMN delivery_target TEXT NOT NULL DEFAULT 'cashshop'"),
+            ("items_delivered", "ALTER TABLE redeem_logs ADD COLUMN items_delivered INTEGER NOT NULL DEFAULT 0"),
+            ("coin_progress_json", "ALTER TABLE redeem_logs ADD COLUMN coin_progress_json TEXT NOT NULL DEFAULT ''"),
+        ] {
+            if !has_col(col) {
+                sqlx::query(ddl)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(|e| format!("升级 redeem_logs.{col} 失败: {e}"))?;
+            }
+        }
 
         sqlx::query(
             r#"
@@ -283,26 +522,117 @@ impl Db {
         .await
         .map_err(|e| format!("初始化 admin_audit_logs 表失败: {e}"))?;
 
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_redeem_logs_login ON redeem_logs(login_name, created_at DESC);")
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_redeem_logs_code_login ON redeem_logs(code_id, login_name, status);")
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_redeem_codes_created ON redeem_codes(created_at DESC);")
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_announcements_sort ON announcements(enabled, pinned DESC, id DESC);")
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_audit_created ON admin_audit_logs(id DESC);")
-            .execute(&self.pool)
-            .await
-            .map_err(|e| e.to_string())?;
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS reward_templates (
+                id             INTEGER PRIMARY KEY AUTOINCREMENT,
+                name           TEXT NOT NULL UNIQUE,
+                description    TEXT NOT NULL DEFAULT '',
+                reward_payload TEXT NOT NULL,
+                created_at     TEXT NOT NULL,
+                updated_at     TEXT NOT NULL
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("初始化 reward_templates 表失败: {e}"))?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS i18n_overrides (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                category   TEXT NOT NULL,
+                source_key TEXT NOT NULL,
+                zh_label   TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(category, source_key)
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("初始化 i18n_overrides 表失败: {e}"))?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS stat_presets (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                login_name   TEXT    NOT NULL,
+                character_id TEXT    NOT NULL,
+                name         TEXT    NOT NULL,
+                note         TEXT    NOT NULL DEFAULT '',
+                strength     INTEGER NOT NULL DEFAULT 0,
+                agility      INTEGER NOT NULL DEFAULT 0,
+                vitality     INTEGER NOT NULL DEFAULT 0,
+                energy       INTEGER NOT NULL DEFAULT 0,
+                leadership   INTEGER NOT NULL DEFAULT 0,
+                created_at   TEXT    NOT NULL,
+                updated_at   TEXT    NOT NULL,
+                UNIQUE(login_name, character_id, name)
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("初始化 stat_presets 表失败: {e}"))?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS character_snapshots (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                login_name        TEXT    NOT NULL,
+                character_id      TEXT    NOT NULL,
+                character_name    TEXT    NOT NULL,
+                captured_at       TEXT    NOT NULL,
+                level             INTEGER NOT NULL DEFAULT 1,
+                master_level      INTEGER NOT NULL DEFAULT 0,
+                resets            INTEGER NOT NULL DEFAULT 0,
+                experience        INTEGER NOT NULL DEFAULT 0,
+                master_experience INTEGER NOT NULL DEFAULT 0,
+                inventory_money   INTEGER NOT NULL DEFAULT 0,
+                vault_money       INTEGER NOT NULL DEFAULT 0,
+                w_coin_c          INTEGER NOT NULL DEFAULT 0,
+                w_coin_p          INTEGER NOT NULL DEFAULT 0,
+                goblin_points     INTEGER NOT NULL DEFAULT 0
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("初始化 character_snapshots 表失败: {e}"))?;
+
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS player_action_logs (
+                id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                login_name   TEXT NOT NULL,
+                character_id TEXT NOT NULL,
+                action_type  TEXT NOT NULL,
+                detail       TEXT NOT NULL DEFAULT '',
+                created_at   TEXT NOT NULL
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("初始化 player_action_logs 表失败: {e}"))?;
+
+        for idx_sql in [
+            "CREATE INDEX IF NOT EXISTS idx_redeem_logs_login ON redeem_logs(login_name, created_at DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_redeem_logs_code_login ON redeem_logs(code_id, login_name, status);",
+            "CREATE INDEX IF NOT EXISTS idx_redeem_codes_created ON redeem_codes(created_at DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_announcements_sort ON announcements(enabled, pinned DESC, id DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_audit_created ON admin_audit_logs(id DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_stat_presets_char ON stat_presets(login_name, character_id, id DESC);",
+            "CREATE INDEX IF NOT EXISTS idx_char_snapshots_char_time ON character_snapshots(character_id, captured_at ASC);",
+            "CREATE INDEX IF NOT EXISTS idx_player_actions_lookup ON player_action_logs(login_name, character_id, action_type, created_at DESC);",
+        ] {
+            sqlx::query(idx_sql)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
 
         Ok(())
     }
@@ -343,6 +673,13 @@ impl Db {
             .filter(|p| *p > 0)
             .unwrap_or(cfg.game_port);
 
+        let get_i32 = |k: &str, default: i32, min_v: i32, max_v: i32| -> i32 {
+            map.get(k)
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .unwrap_or(default)
+                .clamp(min_v, max_v)
+        };
+
         EffectiveSettings {
             site_title: get_str("site_title", &cfg.site_title),
             game_domain: get_str("game_domain", &cfg.game_domain),
@@ -356,6 +693,17 @@ impl Db {
                 "register_closed_message",
                 "管理员暂时关闭了玩家自助注册，请联系服主获取账号。",
             ),
+            allow_stat_reset: get_bool("allow_stat_reset", true),
+            daily_stat_reset_limit: get_i32("daily_stat_reset_limit", 3, 0, 999),
+            stat_reset_fee_type: get_str("stat_reset_fee_type", "free"),
+            stat_reset_fee_amount: get_i32("stat_reset_fee_amount", 0, 0, 2_000_000_000),
+            allow_batch_add_stats: get_bool("allow_batch_add_stats", true),
+            allow_self_unstuck: get_bool("allow_self_unstuck", true),
+            allow_self_clear_pk: get_bool("allow_self_clear_pk", true),
+            clear_pk_fee_type: get_str("clear_pk_fee_type", "free"),
+            clear_pk_fee_amount: get_i32("clear_pk_fee_amount", 0, 0, 2_000_000_000),
+            live_map_refresh_secs: get_i32("live_map_refresh_secs", 30, 0, 600),
+            show_home_highlights: get_bool("show_home_highlights", true),
         }
     }
 
@@ -775,7 +1123,7 @@ impl Db {
             qb.push_bind(like);
             qb.push(")");
         }
-        if matches!(filter.coin_type, "WCoinC" | "WCoinP" | "GoblinPoints") {
+        if matches!(filter.coin_type, "WCoinC" | "WCoinP" | "GoblinPoints" | "Bundle" | "Zen" | "Item") {
             qb.push(" AND coin_type = ");
             qb.push_bind(filter.coin_type);
         }
@@ -1041,15 +1389,649 @@ impl Db {
 
     pub async fn export_logs_csv(&self, search: &str, status: &str) -> Result<String, String> {
         let rows = self.list_logs_filtered(search, status, 10_000).await?;
-        let mut out = String::from("\u{FEFF}时间,兑换码,账号,币种,数量,状态,流水号,错误信息\n");
+        let mut out = String::from("\u{FEFF}时间,兑换码,账号,币种/类型,数量,奖励明细,发放目标,状态,流水号,错误信息\n");
         for l in rows {
             let err = l.error_message.unwrap_or_default().replace('"', "\"\"");
+            let summary = l.reward_summary.replace('"', "\"\"");
+            let target = l.delivery_target.replace('"', "\"\"");
             out.push_str(&format!(
-                "{},{},{},{},{},{},{},\"{}\"\n",
-                l.created_at, l.code_text, l.login_name, l.coin_type, l.amount, l.status, l.reference, err
+                "{},{},{},{},{},\"{}\",\"{}\",{},{},\"{}\"\n",
+                l.created_at, l.code_text, l.login_name, l.coin_type, l.amount, summary, target, l.status, l.reference, err
             ));
         }
         Ok(out)
+    }
+
+    // --- V2 兑换码只读校验、多物品礼包制码与原子预占 ---
+    pub async fn inspect_code_for_account(&self, raw_code: &str, login_name: &str) -> Result<CodeInspectResult, String> {
+        let normalized = raw_code.trim().to_ascii_uppercase();
+        if normalized.is_empty() {
+            return Ok(CodeInspectResult {
+                code: None,
+                already_used_at: None,
+            });
+        }
+        let code: Option<RedeemCodeRow> = sqlx::query_as("SELECT * FROM redeem_codes WHERE code = ?")
+            .bind(&normalized)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        let already_used_at = if let Some(ref c) = code {
+            let used: Option<(String,)> = sqlx::query_as(
+                "SELECT created_at FROM redeem_logs WHERE code_id = ? AND lower(login_name) = lower(?) AND status IN ('pending', 'succeeded', 'uncertain') ORDER BY id DESC LIMIT 1",
+            )
+            .bind(c.id)
+            .bind(login_name)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+            used.map(|(ts,)| ts)
+        } else {
+            None
+        };
+        Ok(CodeInspectResult {
+            code,
+            already_used_at,
+        })
+    }
+
+    pub async fn create_bundle_codes_batch(&self, params: CreateBundleBatchParams) -> Result<Vec<String>, String> {
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let expires_at = params
+            .expires_days
+            .filter(|d| *d > 0)
+            .map(|d| (now + chrono::Duration::days(d)).to_rfc3339());
+
+        let mut created = Vec::with_capacity(params.quantity);
+        let mut attempts = 0usize;
+        while created.len() < params.quantity {
+            attempts += 1;
+            if attempts > params.quantity * 10 + 100 {
+                let _ = tx.rollback().await;
+                return Err("生成唯一兑换码失败，请重试。".to_string());
+            }
+            let code = generate_redeem_code(&params.prefix, 3, 4);
+            let res = sqlx::query(
+                r#"
+                INSERT OR IGNORE INTO redeem_codes
+                    (code, coin_type, amount, reward_kind, reward_payload, template_id, max_uses, used_count, per_account_once, note, enabled, expires_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 1, ?, ?)
+                "#,
+            )
+            .bind(&code)
+            .bind(&params.coin_type)
+            .bind(params.amount.max(0))
+            .bind(&params.reward_kind)
+            .bind(&params.reward_payload)
+            .bind(params.template_id)
+            .bind(params.max_uses)
+            .bind(if params.per_account_once { 1i64 } else { 0i64 })
+            .bind(&params.note)
+            .bind(&expires_at)
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if res.rows_affected() == 1 {
+                created.push(code);
+            }
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(created)
+    }
+
+    pub async fn reserve_redeem_v2(
+        &self,
+        raw_code: &str,
+        login_name: &str,
+        delivery_target: &str,
+        reward_summary: &str,
+        reward_payload: &str,
+    ) -> Result<RedeemReservationV2, RedeemReserveError> {
+        let normalized_code = raw_code.trim().to_ascii_uppercase();
+        if normalized_code.is_empty() {
+            return Err(RedeemReserveError::NotFound);
+        }
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| RedeemReserveError::Db(e.to_string()))?;
+
+        let row: Option<RedeemCodeRow> = sqlx::query_as("SELECT * FROM redeem_codes WHERE code = ?")
+            .bind(&normalized_code)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| RedeemReserveError::Db(e.to_string()))?;
+
+        let Some(code_row) = row else {
+            let _ = tx.rollback().await;
+            return Err(RedeemReserveError::NotFound);
+        };
+        if code_row.enabled == 0 {
+            let _ = tx.rollback().await;
+            return Err(RedeemReserveError::Disabled);
+        }
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        if let Some(ref exp) = code_row.expires_at {
+            if let Ok(exp_dt) = chrono::DateTime::parse_from_rfc3339(exp) {
+                if exp_dt.with_timezone(&Utc) <= now {
+                    let _ = tx.rollback().await;
+                    return Err(RedeemReserveError::Expired);
+                }
+            }
+        }
+        if code_row.used_count >= code_row.max_uses {
+            let _ = tx.rollback().await;
+            return Err(RedeemReserveError::Exhausted);
+        }
+        if code_row.per_account_once == 1 {
+            let dup: Option<(i64,)> = sqlx::query_as(
+                "SELECT id FROM redeem_logs WHERE code_id = ? AND lower(login_name) = lower(?) AND status IN ('pending', 'succeeded', 'uncertain') LIMIT 1",
+            )
+            .bind(code_row.id)
+            .bind(login_name)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| RedeemReserveError::Db(e.to_string()))?;
+            if dup.is_some() {
+                let _ = tx.rollback().await;
+                return Err(RedeemReserveError::AlreadyUsedByAccount);
+            }
+        }
+
+        let updated = sqlx::query(
+            "UPDATE redeem_codes SET used_count = used_count + 1 WHERE id = ? AND used_count < max_uses",
+        )
+        .bind(code_row.id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RedeemReserveError::Db(e.to_string()))?;
+        if updated.rows_affected() != 1 {
+            let _ = tx.rollback().await;
+            return Err(RedeemReserveError::Exhausted);
+        }
+
+        let reference = format!("portal-{}", Uuid::new_v4().simple());
+        let insert_res = sqlx::query(
+            r#"
+            INSERT INTO redeem_logs
+                (code_id, code_text, login_name, coin_type, amount, reward_summary, reward_payload, delivery_target, items_delivered, coin_progress_json, reference, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, 'pending', ?, ?)
+            "#,
+        )
+        .bind(code_row.id)
+        .bind(&code_row.code)
+        .bind(login_name)
+        .bind(&code_row.coin_type)
+        .bind(code_row.amount)
+        .bind(reward_summary)
+        .bind(reward_payload)
+        .bind(delivery_target)
+        .bind(&reference)
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RedeemReserveError::Db(e.to_string()))?;
+
+        let log_id = insert_res.last_insert_rowid();
+        tx.commit()
+            .await
+            .map_err(|e| RedeemReserveError::Db(e.to_string()))?;
+
+        Ok(RedeemReservationV2 {
+            log_id,
+            code_id: code_row.id,
+            code_text: code_row.code,
+            coin_type: code_row.coin_type,
+            amount: code_row.amount,
+            reward_kind: code_row.reward_kind,
+            reward_payload: code_row.reward_payload,
+            note: code_row.note,
+            reference,
+        })
+    }
+
+    pub async fn mark_redeem_items_delivered(&self, log_id: i64) -> Result<(), String> {
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE redeem_logs SET items_delivered = 1, updated_at = ? WHERE id = ?")
+            .bind(&now_str)
+            .bind(log_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn update_redeem_coin_progress(&self, log_id: i64, progress_json: &str) -> Result<(), String> {
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE redeem_logs SET coin_progress_json = ?, updated_at = ? WHERE id = ?")
+            .bind(progress_json)
+            .bind(&now_str)
+            .bind(log_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_manual_bundle_grant(
+        &self,
+        login_name: &str,
+        summary: &str,
+        payload_json: &str,
+        delivery_target: &str,
+        reference: &str,
+        status: &str,
+        err: Option<&str>,
+    ) -> Result<(), String> {
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO redeem_logs
+                (code_id, code_text, login_name, coin_type, amount, reward_summary, reward_payload, delivery_target, items_delivered, coin_progress_json, reference, grant_id, status, error_message, created_at, updated_at)
+            VALUES (NULL, '[GM直发道具]', ?, 'Bundle', 0, ?, ?, ?, 1, '', ?, NULL, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(login_name)
+        .bind(summary)
+        .bind(payload_json)
+        .bind(delivery_target)
+        .bind(reference)
+        .bind(status)
+        .bind(err)
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub async fn list_batch_summaries(&self) -> Result<Vec<BatchSummaryRow>, String> {
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query_as(
+            r#"
+            SELECT
+                CASE WHEN note = '' THEN '(未分组)' ELSE note END AS note,
+                MAX(coin_type) AS coin_type,
+                MAX(reward_kind) AS reward_kind,
+                MAX(reward_payload) AS sample_payload,
+                MAX(amount) AS sample_amount,
+                COUNT(*) AS total_codes,
+                COALESCE(SUM(max_uses), 0) AS total_max_uses,
+                COALESCE(SUM(used_count), 0) AS total_used,
+                SUM(CASE WHEN enabled = 1 AND used_count < max_uses AND (expires_at IS NULL OR expires_at > ?) THEN 1 ELSE 0 END) AS active_codes,
+                MAX(created_at) AS latest_created_at
+            FROM redeem_codes
+            GROUP BY CASE WHEN note = '' THEN '(未分组)' ELSE note END
+            ORDER BY latest_created_at DESC
+            LIMIT 30
+            "#,
+        )
+        .bind(&now_str)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    // --- B1 礼包模板库 ---
+    pub async fn list_templates(&self) -> Result<Vec<RewardTemplateRow>, String> {
+        sqlx::query_as("SELECT * FROM reward_templates ORDER BY id DESC LIMIT 100")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn get_template(&self, id: i64) -> Result<Option<RewardTemplateRow>, String> {
+        sqlx::query_as("SELECT * FROM reward_templates WHERE id = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn create_template(&self, name: &str, description: &str, reward_payload: &str) -> Result<i64, String> {
+        let now_str = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            "INSERT INTO reward_templates (name, description, reward_payload, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(name.trim())
+        .bind(description.trim())
+        .bind(reward_payload)
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("保存礼包模板失败（名称可能重复）：{e}"))?;
+        Ok(res.last_insert_rowid())
+    }
+
+    pub async fn update_template(&self, id: i64, name: &str, description: &str, reward_payload: &str) -> Result<(), String> {
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query(
+            "UPDATE reward_templates SET name = ?, description = ?, reward_payload = ?, updated_at = ? WHERE id = ?",
+        )
+        .bind(name.trim())
+        .bind(description.trim())
+        .bind(reward_payload)
+        .bind(&now_str)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("更新礼包模板失败：{e}"))?;
+        Ok(())
+    }
+
+    pub async fn delete_template(&self, id: i64) -> Result<(), String> {
+        sqlx::query("DELETE FROM reward_templates WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // --- B3 自定义中文词典覆盖 ---
+    pub async fn list_i18n_overrides(&self) -> Result<Vec<I18nOverrideRow>, String> {
+        sqlx::query_as("SELECT * FROM i18n_overrides ORDER BY category ASC, source_key ASC LIMIT 1000")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    pub async fn load_i18n_override_map(&self) -> Result<HashMap<(String, String), String>, String> {
+        let rows: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT category, source_key, zh_label FROM i18n_overrides")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| e.to_string())?;
+        Ok(rows
+            .into_iter()
+            .map(|(cat, key, val)| ((cat, key), val))
+            .collect())
+    }
+
+    pub async fn upsert_i18n_override(&self, category: &str, source_key: &str, zh_label: &str) -> Result<(), String> {
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO i18n_overrides (category, source_key, zh_label, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(category, source_key) DO UPDATE SET zh_label = excluded.zh_label, updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(category.trim())
+        .bind(source_key.trim())
+        .bind(zh_label.trim())
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| format!("保存译名失败：{e}"))?;
+        Ok(())
+    }
+
+    pub async fn delete_i18n_override(&self, id: i64) -> Result<(), String> {
+        sqlx::query("DELETE FROM i18n_overrides WHERE id = ?")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // --- 玩家角色加点预设（单角色最多 10 套） ---
+    pub async fn list_stat_presets(&self, login_name: &str, character_id: &str) -> Result<Vec<StatPresetRow>, String> {
+        sqlx::query_as(
+            "SELECT * FROM stat_presets WHERE lower(login_name) = lower(?) AND character_id = ? ORDER BY id DESC",
+        )
+        .bind(login_name)
+        .bind(character_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn get_stat_preset(&self, id: i64, login_name: &str, character_id: &str) -> Result<Option<StatPresetRow>, String> {
+        sqlx::query_as(
+            "SELECT * FROM stat_presets WHERE id = ? AND lower(login_name) = lower(?) AND character_id = ?",
+        )
+        .bind(id)
+        .bind(login_name)
+        .bind(character_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn save_stat_preset(
+        &self,
+        login_name: &str,
+        character_id: &str,
+        name: &str,
+        note: &str,
+        strength: i32,
+        agility: i32,
+        vitality: i32,
+        energy: i32,
+        leadership: i32,
+    ) -> Result<i64, String> {
+        let clean_name = name.trim();
+        if clean_name.is_empty() || clean_name.chars().count() > 30 {
+            return Err("预设名称需为 1～30 个字符。".to_string());
+        }
+        let now_str = Utc::now().to_rfc3339();
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+
+        let existing: Option<(i64,)> = sqlx::query_as(
+            "SELECT id FROM stat_presets WHERE lower(login_name) = lower(?) AND character_id = ? AND name = ?",
+        )
+        .bind(login_name)
+        .bind(character_id)
+        .bind(clean_name)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let id = if let Some((eid,)) = existing {
+            sqlx::query(
+                "UPDATE stat_presets SET note = ?, strength = ?, agility = ?, vitality = ?, energy = ?, leadership = ?, updated_at = ? WHERE id = ?",
+            )
+            .bind(note.trim())
+            .bind(strength)
+            .bind(agility)
+            .bind(vitality)
+            .bind(energy)
+            .bind(leadership)
+            .bind(&now_str)
+            .bind(eid)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            eid
+        } else {
+            let (cnt,): (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM stat_presets WHERE lower(login_name) = lower(?) AND character_id = ?",
+            )
+            .bind(login_name)
+            .bind(character_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            if cnt >= 10 {
+                let _ = tx.rollback().await;
+                return Err("单个角色最多保存 10 套加点预设，请先删除旧预设或覆盖同名方案。".to_string());
+            }
+            let res = sqlx::query(
+                r#"
+                INSERT INTO stat_presets
+                    (login_name, character_id, name, note, strength, agility, vitality, energy, leadership, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(login_name)
+            .bind(character_id)
+            .bind(clean_name)
+            .bind(note.trim())
+            .bind(strength)
+            .bind(agility)
+            .bind(vitality)
+            .bind(energy)
+            .bind(leadership)
+            .bind(&now_str)
+            .bind(&now_str)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+            res.last_insert_rowid()
+        };
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(id)
+    }
+
+    pub async fn delete_stat_preset(&self, id: i64, login_name: &str, character_id: &str) -> Result<(), String> {
+        sqlx::query("DELETE FROM stat_presets WHERE id = ? AND lower(login_name) = lower(?) AND character_id = ?")
+            .bind(id)
+            .bind(login_name)
+            .bind(character_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // --- 玩家自助操作日志与北京时间每日次数配额 ---
+    pub async fn count_today_player_actions(
+        &self,
+        login_name: &str,
+        character_id: &str,
+        action_types: &[&str],
+    ) -> Result<i64, String> {
+        if action_types.is_empty() {
+            return Ok(0);
+        }
+        let today_bj = Utc::now().with_timezone(&beijing_offset()).date_naive();
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT action_type, created_at FROM player_action_logs WHERE lower(login_name) = lower(?) AND character_id = ? ORDER BY id DESC LIMIT 200",
+        )
+        .bind(login_name)
+        .bind(character_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+
+        let cnt = rows
+            .into_iter()
+            .filter(|(act, ts)| {
+                action_types.contains(&act.as_str())
+                    && chrono::DateTime::parse_from_rfc3339(ts)
+                        .map(|dt| dt.with_timezone(&beijing_offset()).date_naive() == today_bj)
+                        .unwrap_or(false)
+            })
+            .count() as i64;
+        Ok(cnt)
+    }
+
+    pub async fn log_player_action(
+        &self,
+        login_name: &str,
+        character_id: &str,
+        action_type: &str,
+        detail: &str,
+    ) -> Result<(), String> {
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO player_action_logs (login_name, character_id, action_type, detail, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(login_name)
+        .bind(character_id)
+        .bind(action_type)
+        .bind(detail)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    // --- 角色周期收益快照 ---
+    pub async fn insert_character_snapshots(&self, rows: &[NewCharacterSnapshot]) -> Result<usize, String> {
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let now_str = Utc::now().to_rfc3339();
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|e| e.to_string())?;
+        for r in rows {
+            sqlx::query(
+                r#"
+                INSERT INTO character_snapshots
+                    (login_name, character_id, character_name, captured_at, level, master_level, resets, experience, master_experience, inventory_money, vault_money, w_coin_c, w_coin_p, goblin_points)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                "#,
+            )
+            .bind(&r.login_name)
+            .bind(&r.character_id)
+            .bind(&r.character_name)
+            .bind(&now_str)
+            .bind(r.level)
+            .bind(r.master_level)
+            .bind(r.resets)
+            .bind(r.experience)
+            .bind(r.master_experience)
+            .bind(r.inventory_money)
+            .bind(r.vault_money)
+            .bind(r.w_coin_c)
+            .bind(r.w_coin_p)
+            .bind(r.goblin_points)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().await.map_err(|e| e.to_string())?;
+        Ok(rows.len())
+    }
+
+    pub async fn list_character_snapshots_since(
+        &self,
+        character_id: &str,
+        since_rfc3339: &str,
+    ) -> Result<Vec<CharacterSnapshotRow>, String> {
+        sqlx::query_as(
+            "SELECT * FROM character_snapshots WHERE character_id = ? AND captured_at >= ? ORDER BY captured_at ASC LIMIT 2000",
+        )
+        .bind(character_id)
+        .bind(since_rfc3339)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| e.to_string())
+    }
+
+    pub async fn prune_old_snapshots(&self, keep_days: i64) -> Result<u64, String> {
+        let cutoff = (Utc::now() - chrono::Duration::days(keep_days.max(7))).to_rfc3339();
+        let res = sqlx::query("DELETE FROM character_snapshots WHERE captured_at < ?")
+            .bind(&cutoff)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(res.rows_affected())
     }
 }
 
@@ -1141,5 +2123,152 @@ mod tests {
         let ids: Vec<i64> = listed.iter().map(|r| r.id).collect();
         assert_eq!(db.batch_set_enabled(&ids, false).await.unwrap(), 3);
         assert_eq!(db.batch_delete_unused(&ids).await.unwrap(), 3);
+    }
+
+    #[tokio::test]
+    async fn migrates_legacy_sqlite_schema_without_losing_rows_and_accepts_bundle_codes() {
+        let opts = SqliteConnectOptions::from_str("sqlite::memory:")
+            .unwrap()
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .unwrap();
+        // 手动构建旧版带严格 CHECK 约束的表并写入历史数据
+        sqlx::query(
+            r#"
+            CREATE TABLE redeem_codes (
+                id               INTEGER PRIMARY KEY AUTOINCREMENT,
+                code             TEXT    NOT NULL UNIQUE,
+                coin_type        TEXT    NOT NULL CHECK (coin_type IN ('WCoinC', 'WCoinP', 'GoblinPoints')),
+                amount           INTEGER NOT NULL CHECK (amount > 0),
+                max_uses         INTEGER NOT NULL DEFAULT 1 CHECK (max_uses > 0),
+                used_count       INTEGER NOT NULL DEFAULT 0 CHECK (used_count >= 0),
+                per_account_once INTEGER NOT NULL DEFAULT 1 CHECK (per_account_once IN (0, 1)),
+                note             TEXT    NOT NULL DEFAULT '',
+                enabled          INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+                expires_at       TEXT,
+                created_at       TEXT    NOT NULL
+            );
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"
+            CREATE TABLE redeem_logs (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                code_id       INTEGER REFERENCES redeem_codes(id) ON DELETE SET NULL,
+                code_text     TEXT    NOT NULL,
+                login_name    TEXT    NOT NULL,
+                coin_type     TEXT    NOT NULL,
+                amount        INTEGER NOT NULL,
+                reference     TEXT    NOT NULL UNIQUE,
+                grant_id      TEXT,
+                status        TEXT    NOT NULL CHECK (status IN ('pending', 'succeeded', 'uncertain', 'failed')),
+                error_message TEXT,
+                created_at    TEXT    NOT NULL,
+                updated_at    TEXT    NOT NULL
+            );
+            "#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let now = Utc::now().to_rfc3339();
+        sqlx::query("INSERT INTO redeem_codes (id, code, coin_type, amount, max_uses, used_count, per_account_once, note, enabled, created_at) VALUES (7, 'OLD-CODE-1111', 'WCoinC', 500, 5, 1, 1, '旧礼包', 1, ?)")
+            .bind(&now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO redeem_logs (code_id, code_text, login_name, coin_type, amount, reference, status, created_at, updated_at) VALUES (7, 'OLD-CODE-1111', 'alice', 'WCoinC', 500, 'ref-old-1', 'succeeded', ?, ?)")
+            .bind(&now)
+            .bind(&now)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let db = Db { pool };
+        db.migrate().await.unwrap();
+
+        // 历史记录和外键完整保留，且可检出 alice 已兑换过旧码
+        let inspect = db.inspect_code_for_account("OLD-CODE-1111", "alice").await.unwrap();
+        assert!(inspect.already_used_at.is_some());
+        assert_eq!(inspect.code.as_ref().unwrap().id, 7);
+
+        // 可创建新 Bundle 类型兑换码（coin_type='Bundle', amount=0）
+        let bundle_codes = db
+            .create_bundle_codes_batch(CreateBundleBatchParams {
+                reward_kind: "bundle".into(),
+                coin_type: "Bundle".into(),
+                amount: 0,
+                reward_payload: r#"[{"kind":"zen","amount":100000}]"#.into(),
+                template_id: None,
+                quantity: 2,
+                max_uses: 1,
+                per_account_once: true,
+                prefix: "PKG".into(),
+                expires_days: Some(30),
+                note: "新组合包".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(bundle_codes.len(), 2);
+        let summaries = db.list_batch_summaries().await.unwrap();
+        assert!(summaries.iter().any(|s| s.note == "新组合包" && s.total_codes == 2));
+    }
+
+    #[tokio::test]
+    async fn stat_presets_daily_quota_templates_i18n_and_snapshots_work() {
+        let db = Db::open_in_memory().await.unwrap();
+        // 预设最多 10 套
+        for i in 1..=10 {
+            db.save_stat_preset("hero01", "char-uuid-1", &format!("方案{i}"), "", 100, 200, 300, 400, 0)
+                .await
+                .unwrap();
+        }
+        assert!(db
+            .save_stat_preset("hero01", "char-uuid-1", "方案11", "", 100, 200, 300, 400, 0)
+            .await
+            .is_err());
+        assert_eq!(db.list_stat_presets("hero01", "char-uuid-1").await.unwrap().len(), 10);
+
+        // 每日配额计数
+        assert_eq!(db.count_today_player_actions("hero01", "char-uuid-1", &["stat_reset", "preset_apply"]).await.unwrap(), 0);
+        db.log_player_action("hero01", "char-uuid-1", "stat_reset", "测试洗点").await.unwrap();
+        db.log_player_action("hero01", "char-uuid-1", "preset_apply", "测试切换预设").await.unwrap();
+        assert_eq!(db.count_today_player_actions("hero01", "char-uuid-1", &["stat_reset", "preset_apply"]).await.unwrap(), 2);
+
+        // 模板与词典覆盖 CRUD
+        let tid = db.create_template("新手包", "含祝福宝石", r#"[{"kind":"zen","amount":50000}]"#).await.unwrap();
+        assert!(db.get_template(tid).await.unwrap().is_some());
+        db.delete_template(tid).await.unwrap();
+        assert!(db.get_template(tid).await.unwrap().is_none());
+
+        db.upsert_i18n_override("item", "14:13", "定制祝福宝石").await.unwrap();
+        let ov_map = db.load_i18n_override_map().await.unwrap();
+        assert_eq!(ov_map.get(&("item".to_string(), "14:13".to_string())).map(String::as_str), Some("定制祝福宝石"));
+
+        // 角色快照写入与查询
+        let snap = NewCharacterSnapshot {
+            login_name: "hero01".into(),
+            character_id: "char-uuid-1".into(),
+            character_name: "KnightA".into(),
+            level: 350,
+            master_level: 0,
+            resets: 1,
+            experience: 1_000_000,
+            master_experience: 0,
+            inventory_money: 500_000,
+            vault_money: 2_000_000,
+            w_coin_c: 100,
+            w_coin_p: 50,
+            goblin_points: 20,
+        };
+        assert_eq!(db.insert_character_snapshots(&[snap]).await.unwrap(), 1);
+        let since = (Utc::now() - chrono::Duration::days(1)).to_rfc3339();
+        assert_eq!(db.list_character_snapshots_since("char-uuid-1", &since).await.unwrap().len(), 1);
     }
 }
