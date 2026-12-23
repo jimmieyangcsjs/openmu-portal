@@ -250,7 +250,8 @@ flowchart LR
          LISTEN_ADDR: 0.0.0.0:3000
          DATABASE_PATH: /data/portal.db
          SITE_TITLE: ${SITE_TITLE:-奇迹MU 玩家门户}
-         GAME_DOMAIN: ${GAME_DOMAIN:-mu.example.com}
+         # 注意：若使用桌面启动器，此项会被登录成功后用于直连游戏，请填实际开放 44406 的游戏服域名
+         GAME_DOMAIN: ${GAME_DOMAIN:-openmu.example.com}
          GAME_PORT: ${GAME_PORT:-44406}
          CLIENT_DOWNLOAD_URL: ${CLIENT_DOWNLOAD_URL:-}
          ANNOUNCEMENT: ${ANNOUNCEMENT:-}
@@ -313,6 +314,25 @@ flowchart LR
 - 门户管理后台：`https://play.example.com/admin`
 
 > 若仅在局域网通过纯 HTTP 访问调试，请在 Compose 中临时映射端口并将 `COOKIE_SECURE` 设为 `false`，否则浏览器不会保存非 HTTPS Cookie。
+
+### 第四步：配置桌面启动器对接与增量补丁（可选）
+
+如果使用 `mu-launcher` 桌面启动器对接本门户，请在部署后额外确认以下 4 点：
+
+1. **务必核对 `GAME_DOMAIN` 与 `GAME_PORT`**：启动器调用 `POST /api/launcher/login` 登录成功后，会使用这里的 `GAME_DOMAIN`、`GAME_PORT` 与 `LAUNCHER_CHAT_PORT`（默认 `45980`）作为游戏直连地址下发给客户端内存。如果门户域名与游戏服域名不同（例如门户在 `play.example.com`、游戏服在 `game.example.com`），**`GAME_DOMAIN` 必须填游戏服域名**，不要填门户域名。
+2. **启用增量补丁目录**（如暂不需要自动更新，将 `LAUNCHER_PATCH_DIR` 留空并注释挂载卷即可，不影响登录、注册和看板）：
+   ```bash
+   mkdir -p /opt/mu/patches
+   ```
+   在 Compose 中添加只读挂载 `- /opt/mu/patches:/patches:ro` 并设置 `LAUNCHER_PATCH_DIR=/patches`。后续发布新版本时，将打包脚本生成的 `manifest.json` 及差异文件（如 `mu-launcher.exe`、`Main.exe`、`Override/Data/`）直接上传至 `/opt/mu/patches/` 即可生效，**无需重启容器**。
+3. **调整多开上限与强更版本**：
+   - `LAUNCHER_MAX_CLIENTS`（默认 `5`）：控制启动器本地允许同时运行的 `Main.exe` 数量上限。
+   - `LAUNCHER_MIN_VERSION`：高于玩家本地启动器版本时，启动器会硬拦截启动并提示更新。
+4. **部署后验证接口**：
+   ```bash
+   curl -sS https://play.example.com/api/launcher/bootstrap
+   ```
+   确认返回 JSON 中包含 `online_players`、`servers`、`events`、`launcher_config`，且**不包含** `GAME_DOMAIN` 与 `GAME_PORT`。若已配置补丁目录，可再验证 `https://play.example.com/api/launcher/manifest`。
 
 ---
 
