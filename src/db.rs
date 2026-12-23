@@ -1582,12 +1582,6 @@ impl Db {
             let _ = tx.rollback().await;
             return Err(RedeemReserveError::Disabled);
         }
-        if !code_row.reward_kind.eq_ignore_ascii_case("coin") {
-            let _ = tx.rollback().await;
-            return Err(RedeemReserveError::Db(
-                "该兑换码为游戏内道具/金币组合礼包，请前往「兑换码中心」预览物品并选择发放目标后兑换。".to_string(),
-            ));
-        }
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         if let Some(ref exp) = code_row.expires_at {
@@ -2507,5 +2501,44 @@ mod tests {
         assert_eq!(csv_escape_cell("+1+1"), "\"'+1+1\"");
         assert_eq!(csv_escape_cell("@SUM(A1)"), "\"'@SUM(A1)\"");
         assert_eq!(csv_escape_cell("普通文本\"含引号\""), "\"普通文本\"\"含引号\"\"\"");
+    }
+
+    #[tokio::test]
+    async fn reserve_redeem_v2_accepts_bundle_zen_while_v1_rejects() {
+        let db = Db::open_in_memory().await.unwrap();
+        let codes = db
+            .create_bundle_codes_batch(CreateBundleBatchParams {
+                reward_kind: "bundle".into(),
+                coin_type: "Zen".into(),
+                amount: 10_000_000,
+                reward_payload: r#"[{"kind":"zen","amount":10000000}]"#.into(),
+                template_id: None,
+                prefix: "ZEN".into(),
+                quantity: 1,
+                max_uses: 1,
+                per_account_once: true,
+                expires_days: None,
+                note: "1000W Zen test".into(),
+            })
+            .await
+            .unwrap();
+        let code = &codes[0];
+
+        // v1 coin-only endpoint must still reject bundle/zen codes.
+        assert!(db.reserve_redeem(code, "hero01").await.is_err());
+
+        // v2 batch/workbench endpoint must allow bundle/zen/item codes.
+        let resv = db
+            .reserve_redeem_v2(
+                code,
+                "hero01",
+                "公共仓库",
+                "游戏金币 (Zen) +10,000,000",
+                r#"[{"kind":"zen","amount":10000000}]"#,
+            )
+            .await
+            .expect("reserve_redeem_v2 should allow bundle/zen codes");
+        assert_eq!(resv.reward_kind, "bundle");
+        assert_eq!(resv.amount, 10_000_000);
     }
 }
