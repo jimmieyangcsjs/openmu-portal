@@ -41,6 +41,19 @@ pub struct Config {
     pub session_ttl_hours: i64,
     /// 是否开放玩家自助注册
     pub allow_registration: bool,
+
+    /// 启动器 API：聊天服务器端口（随登录后目标一并下发）
+    pub launcher_chat_port: u16,
+    /// 启动器 API：允许本地多开客户端数量上限（默认 5）
+    pub launcher_max_clients: u32,
+    /// 启动器 API：最新启动器版本号
+    pub launcher_latest_version: String,
+    /// 启动器 API：最低强制更新启动器版本号（低于此版本硬拦截启动）
+    pub launcher_min_version: String,
+    /// 启动器 API：差异补丁与 manifest.json 所在目录（可选）
+    pub launcher_patch_dir: Option<PathBuf>,
+    /// 启动器 API：强制更新时引导玩家下载新版本的链接（可选）
+    pub launcher_download_url: Option<String>,
 }
 
 impl Config {
@@ -104,6 +117,19 @@ impl Config {
             .unwrap_or(24)
             .clamp(1, 168);
 
+        let launcher_chat_port: u16 = env_or("LAUNCHER_CHAT_PORT", "45980")
+            .parse()
+            .map_err(|e| format!("LAUNCHER_CHAT_PORT 格式无效: {e}"))?;
+        let launcher_max_clients: u32 = env_or("LAUNCHER_MAX_CLIENTS", "5")
+            .parse()
+            .unwrap_or(5)
+            .clamp(1, 32);
+        let launcher_latest_version = env_or("LAUNCHER_LATEST_VERSION", "1.0.0");
+        let launcher_min_version = env_or("LAUNCHER_MIN_VERSION", "1.0.0");
+        let launcher_patch_dir = env_opt("LAUNCHER_PATCH_DIR").map(PathBuf::from);
+        let launcher_download_url = env_opt("LAUNCHER_DOWNLOAD_URL")
+            .or_else(|| client_download_url.clone());
+
         Ok(Self {
             listen_addr,
             site_title,
@@ -126,6 +152,12 @@ impl Config {
             database_path,
             session_ttl_hours,
             allow_registration,
+            launcher_chat_port,
+            launcher_max_clients,
+            launcher_latest_version,
+            launcher_min_version,
+            launcher_patch_dir,
+            launcher_download_url,
         })
     }
 }

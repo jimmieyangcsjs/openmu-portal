@@ -119,6 +119,29 @@ impl RateLimiter {
         hits.push(now);
         true
     }
+
+    /// 仅检查是否未超限，不计数（适合“仅计失败次数”的登录限流）
+    pub fn check(&self, key: &str, max_hits: usize, window: Duration) -> bool {
+        let now = Instant::now();
+        let mut map = self.buckets.lock().expect("rate limiter mutex poisoned");
+        let Some(hits) = map.get_mut(key) else {
+            return true;
+        };
+        hits.retain(|t| now.duration_since(*t) < window);
+        hits.len() < max_hits
+    }
+
+    /// 手动记录一次命中（如登录密码错误）
+    pub fn record(&self, key: &str, window: Duration) {
+        let now = Instant::now();
+        let mut map = self.buckets.lock().expect("rate limiter mutex poisoned");
+        if map.len() > 10_000 {
+            map.retain(|_, hits| hits.iter().any(|t| now.duration_since(*t) < window));
+        }
+        let hits = map.entry(key.to_string()).or_default();
+        hits.retain(|t| now.duration_since(*t) < window);
+        hits.push(now);
+    }
 }
 
 /// 纯 Rust 内存 SVG 图形验证码（无需外部依赖，一次性消费 + 过期自动清理）
@@ -278,5 +301,20 @@ mod tests {
         let expected = store.entries.lock().unwrap().get(&id).unwrap().0.clone();
         assert!(store.verify_and_consume(&id, &expected.to_ascii_lowercase()));
         assert!(!store.verify_and_consume(&id, &expected));
+    }
+
+    #[test]
+    fn failed_only_limiter_tracks_records_without_blocking_checks() {
+        let limiter = RateLimiter::new();
+        let win = Duration::from_secs(60);
+        for _ in 0..8 {
+            assert!(limiter.check("1.2.3.4:hero", 8, win));
+        }
+        for _ in 0..8 {
+            limiter.record("1.2.3.4:hero", win);
+        }
+        assert!(!limiter.check("1.2.3.4:hero", 8, win));
+        assert!(limiter.check("1.2.3.4:other", 8, win));
+        assert!(limiter.check("5.6.7.8:hero", 8, win));
     }
 }

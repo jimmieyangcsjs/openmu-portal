@@ -8,6 +8,7 @@ mod handlers_player;
 mod i18n;
 mod i18n_data;
 mod icons;
+mod launcher_api;
 mod live_map;
 mod openmu;
 mod pg;
@@ -105,6 +106,7 @@ async fn main() {
         captcha: CaptchaStore::default(),
         account_cache: Mutex::new(HashMap::new()),
         generated_cache: Mutex::new(HashMap::new()),
+        launcher_cache: Mutex::new(None),
     });
 
     // 启动后台任务：首次同步 OpenMU 动态道具/职业/转生目录 + 每 60 分钟采集一次角色周期收益快照
@@ -137,6 +139,13 @@ async fn main() {
         .route("/static/style.css", get(handlers::static_css))
         .route("/static/app.js", get(handlers::static_js))
         .route("/captcha.json", get(handlers::captcha_json))
+        // 启动器公开 JSON API（零 API 密钥，登录免验证码，注册保留验证码）
+        .route("/api/launcher/bootstrap", get(launcher_api::bootstrap_get))
+        .route("/api/launcher/captcha", get(launcher_api::captcha_get))
+        .route("/api/launcher/login", post(launcher_api::login_post))
+        .route("/api/launcher/register", post(launcher_api::register_post))
+        .route("/api/launcher/manifest", get(launcher_api::manifest_get))
+        .route("/api/launcher/files/{*path}", get(launcher_api::file_get))
         // 玩家前台
         .route("/", get(handlers::home))
         .route("/register", get(handlers::register_get).post(handlers::register_post))

@@ -2298,6 +2298,12 @@ mod tests {
             database_path: ":memory:".into(),
             session_ttl_hours: 24,
             allow_registration: true,
+            launcher_chat_port: 45980,
+            launcher_max_clients: 5,
+            launcher_latest_version: "1.0.0".into(),
+            launcher_min_version: "1.0.0".into(),
+            launcher_patch_dir: None,
+            launcher_download_url: None,
         };
         let eff = db.get_effective_settings(&cfg).await;
         assert_eq!(eff.site_title, "新奇迹");

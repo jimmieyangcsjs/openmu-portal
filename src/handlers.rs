@@ -43,6 +43,7 @@ pub struct AppState {
     pub captcha: CaptchaStore,
     pub account_cache: Mutex<HashMap<String, (WebsiteAccount, Instant)>>,
     pub generated_cache: Mutex<HashMap<String, (Vec<String>, Instant)>>,
+    pub launcher_cache: Mutex<Option<(crate::launcher_api::LauncherBootstrap, Instant)>>,
 }
 
 impl AppState {
