@@ -71,6 +71,36 @@ flowchart LR
 | 角色档案 | `/characters/{name}` | 职业、等级、大师等级、转生、战盟与**全简体中文穿戴装备/词条/套装**档案 |
 | 活动预告 | `/events` | 全简体中文 OpenMU 定时活动排期（UTC+8）与客户端每秒自动刷新倒计时 |
 
+### 桌面启动器公开 API（`/api/launcher/*`）
+
+为 `mu-launcher` 桌面启动器提供结构稳定的公开 JSON 接口（**零 API 密钥暴露，完全不影响上述网页端路由与安全策略**）：
+
+| 接口 | 方法 | 鉴权 / 限流 | 说明 |
+| --- | --- | --- | --- |
+| `/api/launcher/bootstrap` | `GET` | 公开（12s 内存缓存） | 返回在线人数、各线路 `players`/`max_players`/`load_percent`/`load_level`（`smooth`/`busy`/`crowded`/`offline`）、公告、活动倒计时（UTC）、Top 3 榜单与 `launcher_config`（版本、`max_clients`、`register_enabled`、`manifest_url`、`download_url`）。**不包含服务器地址与端口** |
+| `/api/launcher/captcha` | `GET` | 公开 | 获取 `{ id, svg_data_uri }` 图形验证码（仅用于启动器注册） |
+| `/api/launcher/login` | `POST` | **免验证码**；IP 总限流 `20次/5分钟` + `(IP, login_name)` **仅计失败次数** `8次/5分钟` | JSON `{ login_name, password }` 校验账号；成功后返回 `{ ok: true, login_name, target: { encoded, mask } }`（`server_host`/`server_port`/`chat_server_port` 仅在此经 HTTPS + XOR/Base64 混淆下发） |
+| `/api/launcher/register` | `POST` | **保留一次性验证码** + `allow_registration` + IP 限流 `8次/10分钟` | JSON `{ login_name, password, email, captcha_id, captcha_code }` 调 OpenMU 注册账号 |
+| `/api/launcher/manifest` | `GET` | 公开 | 读取 `LAUNCHER_PATCH_DIR/manifest.json`（未配置返回 `404`） |
+| `/api/launcher/files/{*path}` | `GET` | 公开 | 只读托管 `LAUNCHER_PATCH_DIR` 下差异补丁文件（严格阻止 `..`、反斜杠、盘符与越界软链） |
+
+> 差异补丁清单 `LAUNCHER_PATCH_DIR/manifest.json` 示例（可由打包脚本自动生成，**不含完整多 GB `Data/` 首包**）：
+>
+> ```json
+> {
+>   "version": "1.0.0",
+>   "generated_at": "2026-12-23T06:00:00Z",
+>   "files": [
+>     {
+>       "path": "mu-launcher.exe",
+>       "sha256": "<64位小写hex>",
+>       "size": 12345678,
+>       "url": "/api/launcher/files/mu-launcher.exe"
+>     }
+>   ]
+> }
+> ```
+
 ### 管理员运营控制台（11 个模块）
 
 | 模块 | 路径 | 依赖 | 主要能力 |
@@ -116,8 +146,14 @@ flowchart LR
 | `LISTEN_ADDR` | 否 | `0.0.0.0:3000` | HTTP 监听地址与端口 |
 | `DATABASE_PATH` | 否 | `/data/portal.db` | 门户自身 SQLite 文件路径（自动无损升级至 v2 schema） |
 | `SITE_TITLE` | 否 | `奇迹MU 玩家门户` | 默认站点标题（可在后台动态覆盖） |
-| `GAME_DOMAIN` | 否 | `mu.example.com` | 兼容保留配置（**玩家前台已全面隐藏服务器地址与端口**，不会向前端输出） |
-| `GAME_PORT` | 否 | `44406` | 兼容保留配置（**玩家前台已全面隐藏服务器地址与端口**，不会向前端输出） |
+| `GAME_DOMAIN` | 否 | `mu.example.com` | 游戏服务器域名（网页前台与 `/api/launcher/bootstrap` **均不输出**；仅在 `POST /api/launcher/login` 成功后随混淆 `target` 下发给启动器） |
+| `GAME_PORT` | 否 | `44406` | 游戏服务器端口（同上，仅在启动器登录成功后下发） |
+| `LAUNCHER_CHAT_PORT` | 否 | `45980` | 随启动器登录成功目标一并下发的聊天服务器端口 |
+| `LAUNCHER_MAX_CLIENTS` | 否 | `5` | 经 `/api/launcher/bootstrap` 下发的本地多开客户端上限（自动限制在 `1..=32`） |
+| `LAUNCHER_LATEST_VERSION` | 否 | `1.0.0` | 启动器最新版本号 |
+| `LAUNCHER_MIN_VERSION` | 否 | `1.0.0` | 启动器最低可用版本号（低于此版本时启动器硬拦截启动） |
+| `LAUNCHER_PATCH_DIR` | 否 | 空 | 启动器差异补丁与 `manifest.json` 的只读静态目录（容器内挂载，如 `/patches`） |
+| `LAUNCHER_DOWNLOAD_URL` | 否 | 回退 `CLIENT_DOWNLOAD_URL` | 强制更新或首包下载引导链接（仅允许 `http://` 或 `https://`） |
 | `CLIENT_DOWNLOAD_URL` | 否 | 空 | 客户端下载链接（仅允许 `http://` 或 `https://`） |
 | `ANNOUNCEMENT` | 否 | 空 | 首页顶部横幅默认提示（可在后台动态覆盖） |
 | `ALLOW_REGISTRATION` | 否 | `true` | 默认是否开放玩家自助注册（可在后台动态覆盖） |
@@ -231,8 +267,16 @@ flowchart LR
          COOKIE_SECURE: ${COOKIE_SECURE:-true}
          TRUST_PROXY: ${TRUST_PROXY:-true}
          SESSION_TTL_HOURS: ${SESSION_TTL_HOURS:-24}
+         # 启动器 API 可选配置（差异补丁目录需同时在 volumes 中挂载）
+         LAUNCHER_CHAT_PORT: ${LAUNCHER_CHAT_PORT:-45980}
+         LAUNCHER_MAX_CLIENTS: ${LAUNCHER_MAX_CLIENTS:-5}
+         LAUNCHER_LATEST_VERSION: ${LAUNCHER_LATEST_VERSION:-1.0.0}
+         LAUNCHER_MIN_VERSION: ${LAUNCHER_MIN_VERSION:-1.0.0}
+         LAUNCHER_PATCH_DIR: ${LAUNCHER_PATCH_DIR:-}
+         LAUNCHER_DOWNLOAD_URL: ${LAUNCHER_DOWNLOAD_URL:-}
        volumes:
          - portal-data:/data
+         # - /opt/mu/patches:/patches:ro   # 启用增量更新时取消注释并设 LAUNCHER_PATCH_DIR=/patches
        logging:
          driver: json-file
          options:
@@ -298,7 +342,8 @@ docker cp openmu-portal:/data/portal.db ./portal-backup-$(date +%Y%m%d).db
 
 ## 安全设计说明
 
-- **前台隐匿服务器地址与端口**：玩家前台全部页面（含首页、登录、个人中心与脚本数据）均不输出游戏服务器域名/IP 与端口，改以实时在线脉搏、线路健康度与活动倒计时等动态态势替代。
+- **前台隐匿服务器地址与端口**：玩家前台全部页面（含首页、登录、个人中心与脚本数据）及 `/api/launcher/bootstrap` 均不输出游戏服务器域名/IP 与端口；游戏连接目标仅在 `POST /api/launcher/login` 身份校验通过后经 HTTPS + XOR/Base64 混淆下发给启动器，随后由启动器经一次性命名管道写入客户端内存。
+- **启动器公开 API 防护**：`/api/launcher/*` 绝不返回任何 OpenMU API 密钥；登录接口虽按设计免验证码，但启用 IP 总限流（`20次/5分钟`）+ `(IP, login_name)` **仅计失败次数**限流（`8次/5分钟`，避免恶意锁号或误伤同 IP 多开切换）；注册接口仍强制一次性 SVG 验证码；补丁文件路由对路径组件与 `canonicalize()` 真实路径双重校验，防止目录穿越与软链逃逸。
 - **多物品组合礼包防重刷 & 零吞码**：
   - 兑换前强制展示物品/货币明细与已使用状态；含游戏内道具或 Zen 的礼包在预占名额**之前**校验目标账号离线状态与 2D 网格连续空位，不满足条件直接拦截提示且**绝不消耗兑换码**。
   - SQLite `BEGIN IMMEDIATE` 原子预占库存与唯一流水号 `portal-<uuid>`；混合礼包独立记录 `item_delivered` 与 `coin_delivered` 阶段状态，单码/批量兑换出现超时或部分失败时标记为「待核对」，管理员在 `/admin/logs` 执行幂等重试时跳过已完成阶段，**绝不双发道具或商城币**。
@@ -360,6 +405,7 @@ openmu-portal/
 │   ├── handlers.rs             # 核心前台与基础后台路由处理器
 │   ├── handlers_player.rs      # 玩家批量兑换预览确认与角色管理工作台处理器
 │   ├── handlers_admin_ext.rs   # 后台礼包制码器、模板库、GM 直发、目录汉化与地图监控处理器
+│   ├── launcher_api.rs         # 启动器公开 JSON API（状态看板 / 免验证码登录 / 注册 / 补丁托管）
 │   ├── views.rs                # 服务端 HTML 渲染骨架（暗金前台 & OLED 后台双主题）
 │   ├── views_player.rs         # 玩家批量兑换预览、角色工作台、收益 SVG 与加点模拟器视图
 │   ├── views_admin_ext.rs      # 后台制码器、模板库、GM 直发、目录补译与 256×256 雷达图视图
@@ -372,7 +418,7 @@ openmu-portal/
     └── app.js                  # 确认弹窗 / 实时加点模拟器 / 礼包构建器 / 地图监控轮询 / Toast
 ```
 
-运行本地单元测试与静态检查（当前包含 42 项核心单元测试）：
+运行本地单元测试与静态检查（当前包含 47 项核心单元测试）：
 
 ```bash
 cargo test
