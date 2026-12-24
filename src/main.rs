@@ -1,6 +1,7 @@
 mod catalog;
 mod config;
 mod db;
+mod drops;
 mod grid;
 mod handlers;
 mod handlers_admin_ext;
@@ -138,6 +139,8 @@ async fn main() {
         .route("/healthz", get(handlers::healthz))
         .route("/static/style.css", get(handlers::static_css))
         .route("/static/app.js", get(handlers::static_js))
+        .route("/static/drops.js", get(drops::drops_js_get))
+        .route("/static/drops_data.json", get(drops::drops_data_get))
         .route("/captcha.json", get(handlers::captcha_json))
         // 启动器公开 JSON API（零 API 密钥，登录免验证码，注册保留验证码）
         .route("/api/launcher/bootstrap", get(launcher_api::bootstrap_get))
@@ -167,6 +170,7 @@ async fn main() {
         .route("/ranking", get(handlers::ranking_get))
         .route("/characters/{name}", get(handlers::character_get))
         .route("/events", get(handlers::events_get))
+        .route("/drops", get(drops::drops_page_get))
         // 管理后台登录 / 退出
         .route("/admin/login", get(handlers::admin_login_get).post(handlers::admin_login_post))
         .route("/admin/logout", post(handlers::admin_logout_post))

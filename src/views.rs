@@ -115,6 +115,7 @@ pub fn layout(ctx: &LayoutCtx<'_>, body: &str) -> String {
           <li><a href="/"{}>{}<span>首页</span></a></li>
           <li><a href="/ranking"{}>{}<span>排行榜</span></a></li>
           <li><a href="/events"{}>{}<span>活动预告</span></a></li>
+          <li><a href="/drops"{}>{}<span>掉落与图鉴</span></a></li>
           <li><a href="/redeem"{}>{}<span>兑换码</span></a></li>
           {auth_items}
         </ul>
@@ -141,6 +142,8 @@ pub fn layout(ctx: &LayoutCtx<'_>, body: &str) -> String {
         icons::trophy(15),
         aria_current(ctx.active, "events"),
         icons::calendar(15),
+        aria_current(ctx.active, "drops"),
+        icons::book(15),
         aria_current(ctx.active, "redeem"),
         icons::ticket(15),
         esc(&ctx.settings.client_version),
