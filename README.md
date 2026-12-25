@@ -237,9 +237,9 @@ flowchart LR
 
 2. **拉取仓库并本地构建镜像**（可按需使用 `https://gh-proxy.com` 加速 GitHub 拉取）：
    ```bash
-   cd /opt/mu
+   cd /opt
    git clone https://gh-proxy.com/https://github.com/jimmieyangcsjs/openmu-portal.git
-   cd /opt/mu/openmu-portal
+   cd /opt/openmu-portal
    docker build -t openmu-portal-local:latest .
    ```
    > 若构建时下载 `crates.io` 依赖超时，可临时启用 RsProxy 源构建完成后还原：
@@ -368,7 +368,7 @@ flowchart LR
 ### 更新镜像（保留全部兑换码 / 公告 / 审计数据）
 
 ```bash
-cd /opt/mu/openmu-portal
+cd /opt/openmu-portal
 # 国内服务器首次可配置只读拉取加速（切勿用代理 URL 执行 git push）
 # git remote set-url origin https://gh-proxy.com/https://github.com/jimmieyangcsjs/openmu-portal.git
 git pull origin main
