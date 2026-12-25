@@ -430,7 +430,7 @@ pub fn option_type_zh_with(t: &str, overrides: &HashMap<(String, String), String
         "Socket Seed Sphere" => "莹之石属性".to_string(),
         "Harmony Option" | "Jewel of Harmony Option" => "再生强化".to_string(),
         "Guardian Option" => "380级强化".to_string(),
-        "Luck (Critical Damage Chance 5%)" => "幸运（会心一击率 +5%）".to_string(),
+        "Luck (Critical Damage Chance 5%)" => "幸运（幸运一击概率 +5%）".to_string(),
         "Blue Fenrir Option" => "蓝炎狼兽属性（防御增强）".to_string(),
         "Black Fenrir Option" => "黑炎狼兽属性（攻击增强）".to_string(),
         "Gold Fenrir Option" => "金炎狼兽属性（全能增强）".to_string(),
@@ -487,7 +487,7 @@ mod tests {
         assert_eq!(option_type_zh("Socket Bonus Option"), "荧光套装奖励");
         assert_eq!(attribute_name_zh("Maximum Health"), "最大生命值");
         assert_eq!(attribute_name_zh("Excellent Damage Chance"), "卓越一击概率");
-        assert_eq!(ancient_set_zh("Hyon", &empty), "汉斯");
+        assert_eq!(ancient_set_zh("Hyon", &empty), "汉斯的龙王");
 
         let mut overrides = HashMap::new();
         overrides.insert(("item".to_string(), "14:13".to_string()), "至尊祝福宝石".to_string());

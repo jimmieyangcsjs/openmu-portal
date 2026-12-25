@@ -609,10 +609,10 @@
 
     // 2. Enhancement + Luck + Life
     var eh = opt.enhancement;
-    html += '<section class="card"><div class="card-head"><h3>常规强化成长（+0 ～ +15）、幸运与生命追加</h3><span class="badge badge-gold">OpenMU 数值</span></div>';
+    html += '<section class="card"><div class="card-head"><h3>常规强化成长（+0 ～ +15）、幸运与追加属性</h3><span class="badge badge-gold">OpenMU 数值</span></div>';
     html += '<div class="grid grid-2" style="margin-bottom:12px">' +
-      '<div class="drops-subcard"><h4>幸运属性（Luck）</h4><p class="muted" style="margin:0">' + esc(eh.luck) + "</p></div>" +
-      '<div class="drops-subcard"><h4>生命宝石追加（Option）</h4><p class="muted" style="margin:0">' + esc(eh.life_option) + "</p></div>" +
+      '<div class="drops-subcard"><h4>幸运属性（+幸运）</h4><p class="muted" style="margin:0">' + esc(eh.luck) + "</p></div>" +
+      '<div class="drops-subcard"><h4>生命宝石追加属性（+追加）</h4><p class="muted" style="margin:0">' + esc(eh.life_option) + "</p></div>" +
       "</div>";
     html += '<div class="table-wrapper"><table><thead><tr><th>成长类型</th>' +
       [1, 3, 5, 7, 9, 10, 11, 12, 13, 14, 15].map(function (l) { return "<th>+" + l + "</th>"; }).join("") +
@@ -632,7 +632,7 @@
     html += "</tbody></table></div></section>";
 
     // 3. Guardian Lv380
-    html += '<section class="card"><div class="card-head"><h3>380 级守护宝石属性（Guardian · 共 ' + DATA.stats.g380 + ' 件支持装备）</h3><span class="dtag g380 static">玛雅合成 · PVP专属</span></div>';
+    html += '<section class="card"><div class="card-head"><h3>追加 380 级装备属性（守护宝石 · 共 ' + DATA.stats.g380 + ' 件支持装备）</h3><span class="dtag g380 static">玛雅合成 · PVP专属</span></div>';
     html += '<div class="grid grid-3">';
     opt.guardian.forEach(function (g) {
       html += '<div class="drops-subcard"><h4 class="drops-orange">' + esc(g.slot) + '</h4><ul class="drops-opt-list">' +
@@ -641,7 +641,7 @@
     html += "</div></section>";
 
     // 4. Harmony
-    html += '<section class="card"><div class="card-head"><h3>再生宝石强化属性（Harmony）</h3><span class="dtag jwl static">精炼塔 · 随机1条</span></div>';
+    html += '<section class="card"><div class="card-head"><h3>再生强化属性（Harmony）</h3><span class="dtag jwl static">精炼塔 · 随机1条</span></div>';
     html += '<div class="grid grid-3">';
     opt.harmony.forEach(function (g) {
       html += '<div class="drops-subcard"><h4 class="drops-amber">' + esc(g.group) + '</h4>' +
