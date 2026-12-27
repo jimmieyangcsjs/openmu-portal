@@ -130,6 +130,7 @@ pub struct BatchPreviewResponse {
     pub account_online: Option<bool>,
     pub pg_available: bool,
     pub characters: Vec<PreviewCharOption>,
+    pub total_goblin_points: i64,
     pub total_zen: i64,
     pub total_item_count: usize,
 }
@@ -871,6 +872,7 @@ pub async fn preview_batch_codes(
             account_online: None,
             pg_available: deps.pg.is_some(),
             characters: vec![],
+            total_goblin_points: 0,
             total_zen: 0,
             total_item_count: 0,
         };
@@ -883,6 +885,7 @@ pub async fn preview_batch_codes(
     let mut needs_delivery_target = false;
     let mut vault_allowed = true;
     let mut vault_block_reason: Option<String> = None;
+    let mut total_goblin_points: i64 = 0;
     let mut total_zen: i64 = 0;
     let mut total_item_count: usize = 0;
 
@@ -931,7 +934,11 @@ pub async fn preview_batch_codes(
                             RewardEntry::Item { quantity, .. } => {
                                 total_item_count += (*quantity).max(1) as usize;
                             }
-                            RewardEntry::Coin { .. } => {}
+                            RewardEntry::Coin { coin_type, amount } => {
+                                if coin_type == "GoblinPoints" {
+                                    total_goblin_points = total_goblin_points.saturating_add((*amount).max(0) as i64);
+                                }
+                            }
                         }
                     }
                 }
@@ -975,6 +982,7 @@ pub async fn preview_batch_codes(
         account_online,
         pg_available: deps.pg.is_some(),
         characters,
+        total_goblin_points,
         total_zen,
         total_item_count,
     }

@@ -7,6 +7,7 @@
   var curTab = "drop";
   var activeLegend = "";
   var itemQuick = "all";
+  var boxQuick = "all";
   var collapsed = new Set();
   var searchTimer = null;
   var setById = {};
@@ -221,14 +222,23 @@
 
     // Option eligibility
     var notes = [];
-    if (it.exc) notes.push("支持卓越属性（常规 0.01% 随机池，必带技能+≥1 条卓越）");
+    if (it.exc) notes.push("支持卓越属性（野外怪物 0.01% 随机池最多 2 条；本服昆顿/金银箱最高 6 条 70%）");
     if (it.sck > 0) notes.push("最多支持 " + it.sck + " 个镶嵌槽（默认未入常规随机池，需手动配置 SocketItem 组）");
     if (it.g380) notes.push("支持 380 级守护宝石额外 PVP 属性（可在「词条与强化属性」页查询）");
     if (it.jwl) notes.push("位于全局 0.1% 宝石掉落组（所有达标等级常规地图）");
     if (it.jg && !it.jwl) notes.push("位于全局 0.1% 宝石掉落组（OpenMU 默认归入 Jewel 组）");
+    var xshopHit = DATA.server_overrides && DATA.server_overrides.xshop_items && DATA.server_overrides.xshop_items[it.g + "," + it.n];
+    if (xshopHit) {
+      var priceTxt = xshopHit.min_price === xshopHit.max_price
+        ? fmtNum(xshopHit.min_price)
+        : (fmtNum(xshopHit.min_price) + "~" + fmtNum(xshopHit.max_price));
+      notes.push("X 店在售：" + xshopHit.zh + "（" + xshopHit.specs + " / " + priceTxt + " 小霸王币）");
+    }
     if (notes.length) {
       html += '<div class="did-section"><div class="did-sec-head"><strong>特殊规则</strong></div><ul class="did-notes">' +
-        notes.map(function (n) { return "<li>" + esc(n) + "</li>"; }).join("") + "</ul></div>";
+        notes.map(function (n) { return "<li>" + esc(n) + "</li>"; }).join("") + "</ul>" +
+        (xshopHit ? '<div style="margin-top:8px"><a class="btn btn-sm" href="/settings?q=' + encodeURIComponent(it.zh) + '#xshop">去当前 X 店查看 →</a></div>' : "") +
+        "</div>";
     }
 
     // Drop sources
@@ -552,9 +562,10 @@
       if (fKey === "exc" && !it.exc) continue;
       if (clsFilter && (!it.cls || it.cls.indexOf(clsFilter) < 0)) continue;
       if (q) {
+        var qNorm = q.replace(/\//g, ",");
         var mapNames = (it.m || []).concat(it.em || []).map(function (mi) { return mapByIdx[mi].zh; }).join(" ");
-        var hay = (it.g + "," + it.n + " " + it.zh + " " + it.en + " " + it.cat + " " + mapNames + " " + (it.sk || "")).toLowerCase();
-        if (hay.indexOf(q) < 0) continue;
+        var hay = (it.g + "," + it.n + " " + it.g + "/" + it.n + " " + it.zh + " " + it.en + " " + it.cat + " " + mapNames + " " + (it.sk || "")).toLowerCase();
+        if (hay.indexOf(q) < 0 && hay.indexOf(qNorm) < 0) continue;
       }
       rows.push({ idx: i, it: it });
     }
@@ -599,13 +610,31 @@
 
     var html = '<div class="drops-opt-section">';
     // 1. Excellent
-    html += '<section class="card"><div class="card-head"><h3>卓越属性词条（Excellent）</h3><span class="dtag exc static">最多随机 2 条 · 怪物 0.01%</span></div>';
+    html += '<section class="card"><div class="card-head"><h3>卓越属性词条（Excellent）</h3><span class="dtag exc static">野外 0.01%（最多2条） · 定制宝箱最多 6 条</span></div>';
     html += '<div class="grid grid-3">';
     opt.excellent.forEach(function (g) {
       html += '<div class="drops-subcard"><h4 class="drops-exc-txt">' + esc(g.group) + '</h4><ul class="drops-opt-list">' +
         g.items.map(function (t) { return "<li>" + hi(t, q) + "</li>"; }).join("") + "</ul></div>";
     });
-    html += "</div></section>";
+    html += "</div>";
+    var ov = DATA.server_overrides;
+    if (ov && ov.exc_distribution && ov.exc_distribution.length) {
+      var mx = Math.max.apply(null, ov.exc_distribution.map(function (d) { return d.pct || 0; })) || 1;
+      html += '<div class="drops-subcard" style="margin-top:12px"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px">' +
+        '<h4 class="drops-amber" style="margin:0">本服定制宝箱卓越概率（昆顿 +1～+5 / 金箱 / 银箱）</h4>' +
+        '<a class="btn btn-sm" href="/settings#xshop">查看当前设置与 X 店 →</a></div>' +
+        '<div class="exc-dist-list">' +
+        ov.exc_distribution.map(function (d) {
+          var w = Math.max(2, Math.min(100, (d.pct / mx) * 100));
+          return '<div class="exc-dist-row' + (d.count === ov.boxes_exc_max ? " full" : "") + '">' +
+            '<span class="exc-dist-k">' + d.count + ' 条卓越</span>' +
+            '<div class="exc-dist-bar"><span style="width:' + w.toFixed(1) + '%"></span></div>' +
+            '<span class="exc-dist-v mono">' + d.pct.toFixed(2) + '%</span></div>';
+        }).join("") +
+        '</div><p class="hint" style="margin:8px 0 0">第 1 条 100% 必出，第 2～' + ov.boxes_exc_max + ' 条每条独立追加率 ' +
+        Math.round((ov.boxes_exc_chance || 0.7) * 100) + '%（期望平均 ' + (ov.boxes_avg_options || 4.5).toFixed(2) + ' 条）。</p></div>';
+    }
+    html += "</section>";
 
     // 2. Enhancement + Luck + Life
     var eh = opt.enhancement;
@@ -699,20 +728,41 @@
 
   function renderBoxesTab(q, box, countEl) {
     var rows = DATA.boxes.filter(function (r) {
+      if (boxQuick === "custom" && !r.custom) return false;
+      if (boxQuick === "xshop" && !r.xshop) return false;
       if (!q) return true;
       return (r.source + " " + r.desc_zh + " " + r.desc_en + " " + r.item_type + " " + r.items).toLowerCase().indexOf(q) >= 0;
     });
-    countEl.textContent = "显示 " + rows.length + " 个宝箱与礼盒掉落组";
-    if (!rows.length) { box.innerHTML = '<div class="empty">没有匹配的宝箱或礼盒。</div>'; return; }
+    countEl.textContent = "显示 " + rows.length + " / " + DATA.boxes.length + " 个宝箱与礼盒掉落组（含 7 个本服定制 6 卓越宝箱）";
+    if (!rows.length) {
+      box.innerHTML = '<div class="empty">没有匹配的宝箱或礼盒。<br><button type="button" class="btn btn-sm" id="drops-box-reset" style="margin-top:10px">清空筛选</button></div>';
+      var rb = document.getElementById("drops-box-reset");
+      if (rb) rb.addEventListener("click", function () {
+        boxQuick = "all";
+        document.getElementById("drops-q").value = "";
+        render();
+      });
+      return;
+    }
+    var curName = (DATA.server_overrides && DATA.server_overrides.currency_name) || "小霸王币";
     box.innerHTML =
       '<div class="table-wrapper"><table><thead><tr>' +
-      "<th>来源</th><th>宝箱 / 礼盒说明</th><th>概率</th><th>类型</th><th>等级</th><th>池内数</th><th>物品明细</th>" +
+      "<th>来源</th><th>宝箱 / 礼盒说明</th><th>概率</th><th>卓越规则</th><th>等级 / 开启</th><th>池内数</th><th>物品明细</th>" +
       "</tr></thead><tbody>" +
       rows.map(function (r) {
+        var excRule = r.custom
+          ? '<span class="dtag exc static">最多 ' + (r.exc_max || 6) + " 条 / " + Math.round((r.exc_chance || 0.7) * 100) + "%</span>"
+          : esc(r.item_type);
+        var xshopLine = "";
+        if (r.xshop) {
+          var pTxt = r.xshop.min_price === r.xshop.max_price ? fmtNum(r.xshop.min_price) : (fmtNum(r.xshop.min_price) + "~" + fmtNum(r.xshop.max_price));
+          xshopLine = '<div class="drops-cell-sub"><a href="/settings?q=' + encodeURIComponent(r.xshop.zh) + '#xshop">X店在售：' + esc(r.xshop.zh) + " · " + pTxt + " " + esc(curName) + "</a></div>";
+        }
         return '<tr><td data-label="来源">' + esc(r.source) +
-          "</td><th>" + hi(r.desc_zh, q) + '<div class="drops-cell-sub">' + hi(r.desc_en, q) + "</div>" +
+          "</td><th>" + hi(r.desc_zh, q) + (r.custom ? ' <span class="badge badge-gold">本服定制</span>' : "") +
+          '<div class="drops-cell-sub">' + hi(r.desc_en, q) + "</div>" + xshopLine +
           '</th><td class="mono" data-label="概率">' + fmtPct(r.chance) +
-          '</td><td data-label="类型">' + esc(r.item_type) +
+          '</td><td data-label="规则">' + excRule +
           '</td><td class="mono" data-label="等级">' + esc(r.level) +
           '</td><td class="mono" data-label="池内数">' + r.count +
           '</td><td data-label="明细">' + hi(r.items, q) + "</td></tr>";
@@ -758,6 +808,22 @@
           itemQuick = b.getAttribute("data-q");
           activeLegend = "";
           syncLegendUI();
+          render();
+        });
+      });
+    } else if (curTab === "boxes") {
+      qpb.style.display = "flex";
+      var bDefs = [
+        ["all", "全部宝箱 (" + DATA.boxes.length + ")"],
+        ["custom", "本服定制 6卓越/70% (7)"],
+        ["xshop", "X店关联 (昆顿/金银钥匙)"]
+      ];
+      qpb.innerHTML = bDefs.map(function (d) {
+        return '<button type="button" class="drops-qpill' + (boxQuick === d[0] ? " active" : "") + '" data-bq="' + d[0] + '">' + d[1] + "</button>";
+      }).join("");
+      qpb.querySelectorAll("button").forEach(function (b) {
+        b.addEventListener("click", function () {
+          boxQuick = b.getAttribute("data-bq");
           render();
         });
       });

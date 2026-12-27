@@ -15,6 +15,7 @@ mod openmu;
 mod pg;
 mod redeem;
 mod security;
+mod settings_page;
 mod snapshots;
 mod stats;
 mod views;
@@ -108,6 +109,7 @@ async fn main() {
         account_cache: Mutex::new(HashMap::new()),
         generated_cache: Mutex::new(HashMap::new()),
         launcher_cache: Mutex::new(None),
+        settings_cache: Mutex::new(None),
     });
 
     // 启动后台任务：首次同步 OpenMU 动态道具/职业/转生目录 + 每 60 分钟采集一次角色周期收益快照
@@ -141,6 +143,8 @@ async fn main() {
         .route("/static/app.js", get(handlers::static_js))
         .route("/static/drops.js", get(drops::drops_js_get))
         .route("/static/drops_data.json", get(drops::drops_data_get))
+        .route("/static/settings.js", get(settings_page::settings_js_get))
+        .route("/api/settings/current", get(settings_page::settings_data_get))
         .route("/captcha.json", get(handlers::captcha_json))
         // 启动器公开 JSON API（零 API 密钥，登录免验证码，注册保留验证码）
         .route("/api/launcher/bootstrap", get(launcher_api::bootstrap_get))
@@ -162,6 +166,7 @@ async fn main() {
         .route("/account/characters/{name}/presets/save", post(handlers_player::character_preset_save_post))
         .route("/account/characters/{name}/presets/{id}/apply", post(handlers_player::character_preset_apply_post))
         .route("/account/characters/{name}/presets/{id}/delete", post(handlers_player::character_preset_delete_post))
+        .route("/account/characters/{name}/rename", post(handlers_player::character_rename_post))
         .route("/account/characters/{name}/unstuck", post(handlers_player::character_unstuck_post))
         .route("/account/characters/{name}/clear-pk", post(handlers_player::character_clear_pk_post))
         .route("/redeem", get(handlers::redeem_get).post(handlers::redeem_post))
@@ -171,6 +176,7 @@ async fn main() {
         .route("/characters/{name}", get(handlers::character_get))
         .route("/events", get(handlers::events_get))
         .route("/drops", get(drops::drops_page_get))
+        .route("/settings", get(settings_page::settings_page_get))
         // 管理后台登录 / 退出
         .route("/admin/login", get(handlers::admin_login_get).post(handlers::admin_login_post))
         .route("/admin/logout", post(handlers::admin_logout_post))

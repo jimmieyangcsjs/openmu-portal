@@ -83,21 +83,19 @@ pub fn render_bundle_builder_widget(
   {tpl_bar}
   <div class="grid grid-2" style="gap:12px;margin-bottom:12px">
     <div class="bb-box">
-      <div class="bb-box-title">1. 添加商城币 / 金币 (Zen)</div>
+      <div class="bb-box-title">1. 添加小霸王币 / 游戏金币 (Zen)</div>
       <div class="form-row" style="align-items:end">
         <div class="field" style="margin-bottom:0">
-          <label>商城币种</label>
+          <label>统一货币</label>
           <select class="bb-coin-type">
-            <option value="WCoinC">WCoin (C) 积分</option>
-            <option value="WCoinP">WCoin (P) 绑定币</option>
-            <option value="GoblinPoints">哥布林积分</option>
+            <option value="GoblinPoints" selected>小霸王币（原哥布林币）</option>
           </select>
         </div>
         <div class="field" style="margin-bottom:0">
           <label>数量</label>
           <input type="number" class="bb-coin-amount" min="1" max="10000000" value="500">
         </div>
-        <button type="button" class="btn btn-sm bb-add-coin">+ 加入商城币</button>
+        <button type="button" class="btn btn-sm bb-add-coin">+ 加入小霸王币</button>
       </div>
       <div class="form-row" style="align-items:end;margin-top:10px">
         <div class="field" style="margin-bottom:0;grid-column:span 2">

@@ -1777,3 +1777,48 @@ button.dtag:hover { filter: brightness(1.18); transform: translateY(-1px); }
   .drops-sets-grid { grid-template-columns: 1fr; }
   .did-kv { grid-template-columns: 1fr; gap: 2px; }
 }
+
+/* === Current Settings & X-Shop Explorer (/settings) === */
+.exc-dist-list { display: grid; gap: 6px; }
+.exc-dist-row {
+  display: grid;
+  grid-template-columns: 68px minmax(0, 1fr) 54px;
+  gap: 8px;
+  align-items: center;
+  font-size: 0.8rem;
+}
+.exc-dist-k { color: var(--muted); white-space: nowrap; }
+.exc-dist-row.full .exc-dist-k,
+.exc-dist-row.full .exc-dist-v { color: var(--d-exc-fg); font-weight: 700; }
+.exc-dist-bar {
+  block-size: 10px;
+  background: #0a0d16;
+  border-radius: 999px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+}
+.exc-dist-bar > span {
+  display: block;
+  block-size: 100%;
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.55), #34d399);
+  border-radius: 999px;
+}
+.exc-dist-row.full .exc-dist-bar > span {
+  background: linear-gradient(90deg, #b4842f, #f5d894);
+}
+.exc-dist-v { text-align: right; color: var(--text); font-variant-numeric: tabular-nums; }
+
+.xshop-tier-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.xshop-tier {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(226, 182, 89, 0.1);
+  border: 1px solid rgba(226, 182, 89, 0.28);
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+.xshop-spec { color: var(--muted); font-size: 0.75rem; }
+.xshop-tier strong { color: var(--gold-hi); }

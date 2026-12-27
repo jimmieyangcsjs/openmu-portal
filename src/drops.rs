@@ -43,9 +43,12 @@ pub fn drops_page_body() -> String {
   <div class="page-head">
     <div>
       <h1>{}<span>掉落与装备图鉴</span></h1>
-      <p>查询 OpenMU Season 6 默认地图怪物掉落、38 套远古套装与阶梯属性、装备基础数值（支持 +0～+15 强化预览）、词条规则与宝箱奖励。</p>
+      <p>结合 OpenMU Season 6 默认掉落与本服最新定制规则（昆顿 +1～+5 / 金银箱最高 6 条卓越 70%、精华药水 255 叠加、长效持久 Buff）。</p>
     </div>
-    <a class="btn btn-sm" href="/events">{}<span>活动排期</span></a>
+    <div class="inline-form">
+      <a class="btn btn-sm btn-primary" href="/settings#xshop">{}<span>当前设置与 X 店</span></a>
+      <a class="btn btn-sm" href="/events">{}<span>活动排期</span></a>
+    </div>
   </div>
 
   <div class="grid grid-5 drops-kpis" id="drops-kpis" aria-label="图鉴数据概览">
@@ -107,7 +110,7 @@ pub fn drops_page_body() -> String {
     <div class="drops-quick-pills" id="drops-quick-pills" style="display:none"></div>
 
     <div class="drops-rule-note">
-      {}<span><strong>提示：</strong>点击任意物品标签即可弹出<strong>属性详情与 +0～+15 强化预览</strong>；带 <span class="drops-sup">套</span> 蓝标表示属于远古套装底子（默认仅赤色要塞等专属奖励产出套装属性）。金币掉落 <b>50%</b>、普通随机 <b>30%</b>（怪Lv-12 &lt; DropLv ≤ 怪Lv）、宝石组 <b>0.1%</b>、卓越 <b>0.01%</b>（怪Lv-25 段，必带技能与≥1条卓越）。</span>
+      {}<span><strong>提示：</strong>点击任意物品标签即可弹出<strong>属性详情与 +0～+15 强化预览</strong>；带 <span class="drops-sup">套</span> 蓝标表示属于远古套装底子（默认仅赤色要塞等专属奖励产出套装属性）。野外怪物：金币 <b>50%</b>、普通 <b>30%</b>（怪Lv-12 &lt; DropLv ≤ 怪Lv）、宝石组 <b>0.1%</b>、卓越 <b>0.01%</b>（最多 2 条）；<strong>本服定制：昆顿 +1～+5 与金/银箱最高 6 条卓越（追加率 70%，平均 4.5 条）</strong>，详见 <a href="/settings">当前设置 →</a></span>
     </div>
   </div>
 
@@ -128,6 +131,7 @@ pub fn drops_page_body() -> String {
 </div>
 <script src="/static/drops.js"></script>"#,
         icons::book(20),
+        icons::sliders(14),
         icons::calendar(14),
         icons::map_pin(15),
         icons::layers(15),
@@ -194,6 +198,16 @@ mod tests {
         assert!(!val["options"]["harmony"].as_array().unwrap().is_empty());
         assert!(!val["options"]["guardian"].as_array().unwrap().is_empty());
         assert!(!val["options"]["excellent"].as_array().unwrap().is_empty());
+        assert_eq!(val["server_overrides"]["currency_name"], "小霸王币");
+        assert_eq!(val["server_overrides"]["boxes_exc_max"], 6);
+        assert_eq!(val["server_overrides"]["boxes_exc_chance"], 0.7);
+        let custom_boxes = val["boxes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["custom"].as_bool() == Some(true))
+            .count();
+        assert_eq!(custom_boxes, 7, "expected Kundun +1..+5 + Golden + Silver boxes");
         assert!(!DROPS_DATA_JSON.contains("secret.internal.example"));
     }
 }

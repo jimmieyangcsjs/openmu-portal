@@ -237,12 +237,12 @@ pub fn character_workbench_page(
     <div class="stat-card">
       <div class="label">周期兑换码与福利</div>
       <div class="value">{} 笔</div>
-      <div class="sub">WCoinC +{} · WCoinP +{} · 哥布林 +{} · Zen +{} · 道具 {} 件</div>
+      <div class="sub">小霸王币 +{} · Zen +{} · 道具 {} 件{}</div>
     </div>
     <div class="stat-card">
-      <div class="label">当前资产快照</div>
-      <div class="value" style="font-size:1.15rem">{} Zen</div>
-      <div class="sub">公共仓库 {} Zen · 自由点 {}</div>
+      <div class="label">当前游戏内积分（小霸王币）</div>
+      <div class="value gold" style="font-size:1.2rem">{}</div>
+      <div class="sub">背包 {} Zen · 仓库 {} Zen · 自由点 {}</div>
     </div>
   </div>"#,
         icons::activity(18),
@@ -254,11 +254,15 @@ pub fn character_workbench_page(
         format_number(earnings.inventory_zen_delta),
         format_number(earnings.vault_zen_delta),
         earnings.redeem_count,
-        format_number(earnings.redeem_wc_c),
-        format_number(earnings.redeem_wc_p),
         format_number(earnings.redeem_gp),
         format_number(earnings.redeem_zen),
         earnings.redeem_items_count,
+        if earnings.redeem_wc_c > 0 || earnings.redeem_wc_p > 0 {
+            format!("（旧W币 C +{} / P +{}）", format_number(earnings.redeem_wc_c), format_number(earnings.redeem_wc_p))
+        } else {
+            String::new()
+        },
+        format_number(ch.goblin_points as i64),
         format_number(ch.inventory_money as i64),
         format_number(ch.vault_money as i64),
         format_number(ch.stats.level_up_points as i64)
@@ -667,7 +671,38 @@ pub fn character_workbench_page(
     }
     body.push_str("</section>");
 
-    // === 4. 便捷自助工具（A2 脱离卡死 / A3 自助洗红 / A5 转生预览） ===
+    // === 4. 便捷自助工具（角色改名 / A2 脱离卡死 / A3 自助洗红 / A5 转生预览） ===
+    let _ = write!(
+        body,
+        r#"<section class="card gold">
+  <div class="card-head">
+    <h2>{}<span>角色改名（支持简体中文）</span></h2>
+    <span class="badge badge-gold">当前小霸王币：{}</span>
+  </div>
+  <p class="muted">同步游戏客户端规则：<strong>纯英文/数字 3～10 字符</strong>，或 <strong>含中文 2～10 字符且 UTF-8 ≤10 字节（最多 3 个汉字）</strong>，不可含空格或特殊符号。<strong>改名前必须先彻底退出游戏角色</strong>（检测到在线将拒绝修改以防回档）。</p>
+  <form method="post" action="/account/characters/{enc_name}/rename" id="char-rename-form" data-confirm-title="确认修改角色名" data-confirm="确认将角色「{}」修改为新名称？操作前请确认账号已完全退出游戏，改名后重新登录游戏生效。" data-confirm-label="确认改名">
+    <input type="hidden" name="csrf" value="{}">
+    <div class="form-row" style="align-items:end">
+      <div class="field" style="margin-bottom:0">
+        <label for="new_char_name">当前名称：<strong>{}</strong></label>
+        <input type="text" id="new_char_name" name="new_name" maxlength="10" required placeholder="如：小霸王 / 勇者 / Hero01" autocomplete="off">
+      </div>
+      <div class="field" style="margin-bottom:8px">
+        <span class="hint" id="rename-byte-hint">UTF-8 字节长度：<strong class="mono">0 / 10</strong>（1 个汉字占 3 字节，最多 3 字）</span>
+      </div>
+      <div class="field" style="margin-bottom:0">
+        <button type="submit" class="btn btn-primary btn-block">确认修改角色名</button>
+      </div>
+    </div>
+  </form>
+</section>"#,
+        icons::user(18),
+        format_number(ch.goblin_points as i64),
+        esc(&ch.name),
+        esc(csrf),
+        esc(&ch.name)
+    );
+
     body.push_str(r#"<div class="grid grid-3">"#);
 
     // A2 脱离卡死
@@ -843,6 +878,9 @@ mod tests {
                 req_energy: 0,
                 req_leadership: 0,
             }],
+            goblin_points: 1234,
+            w_coin_c: 0,
+            w_coin_p: 0,
         };
         let meta = ClassStatMeta {
             class_number: 7,
@@ -923,6 +961,8 @@ mod tests {
         assert!(html.contains("stat-sim-data"), "must embed simulator JSON");
         assert!(html.contains("黑龙王之剑"), "must render A1 equipped gear warning");
         assert!(html.contains("PK方案&lt;script&gt;"), "must escape preset name");
+        assert!(html.contains("1,234"), "must show current in-game GoblinPoints balance");
+        assert!(html.contains("角色改名"), "must render rename form");
         assert!(!html.contains("PK方案<script>"), "must not leak raw script tag");
         assert!(!html.contains("secret-mu-host.internal"), "must never leak game_domain");
         assert!(!html.contains("55901"), "must never leak game_port");

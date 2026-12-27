@@ -397,6 +397,13 @@ function escHtml(str) {
     if (data.truncated_count && data.truncated_count > 0) {
       html += '<div class="alert alert-info"><span>单次最多批量预览 20 个兑换码，超出上限的 ' + data.truncated_count + " 个兑换码已被截断，请分批兑换。</span></div>";
     }
+    if (data.valid_count > 0 && (data.total_goblin_points > 0 || data.total_zen > 0 || data.total_item_count > 0)) {
+      var parts = [];
+      if (data.total_goblin_points > 0) parts.push("<strong>小霸王币 +" + Number(data.total_goblin_points).toLocaleString("zh-CN") + "</strong>");
+      if (data.total_zen > 0) parts.push("<strong>金币 +" + Number(data.total_zen).toLocaleString("zh-CN") + " Zen</strong>");
+      if (data.total_item_count > 0) parts.push("<strong>道具 " + data.total_item_count + " 件</strong>");
+      html += '<div class="alert alert-ok"><span>本次 ' + data.valid_count + " 个有效码预计共发放：" + parts.join(" · ") + "</span></div>";
+    }
     html += '<div class="preview-code-list">';
     (data.items || []).forEach(function (it) {
       var cardCls = it.status === "valid" ? "preview-code-card valid" : "preview-code-card invalid";
@@ -789,13 +796,34 @@ function loadPresetToSim(s, a, v, e, c) {
   });
 })();
 
+/* === Character Rename Live UTF-8 Byte Counter === */
+(function () {
+  document.addEventListener("DOMContentLoaded", function () {
+    var input = document.getElementById("new_char_name");
+    var hint = document.getElementById("rename-byte-hint");
+    if (!input || !hint) return;
+    var enc = typeof TextEncoder !== "undefined" ? new TextEncoder() : null;
+    function update() {
+      var val = input.value.trim();
+      var bytes = enc ? enc.encode(val).length : val.length;
+      var over = bytes > 10;
+      hint.innerHTML = 'UTF-8 字节长度：<strong class="mono" style="color:' +
+        (over ? "var(--red)" : (bytes > 0 ? "var(--green)" : "inherit")) +
+        '">' + bytes + " / 10</strong>" +
+        (over ? "（超出上限，最多 3 个汉字）" : "（1 个汉字占 3 字节，最多 3 字）");
+    }
+    input.addEventListener("input", update);
+    update();
+  });
+})();
+
 
 /* === Admin Chinese Item/Bundle Builder Controller === */
 (function () {
   var COIN_LABELS = {
-    WCoinC: "WCoin (C) 积分",
-    WCoinP: "WCoin (P) 绑定币",
-    GoblinPoints: "哥布林积分"
+    GoblinPoints: "小霸王币",
+    WCoinC: "WCoin (C)（历史）",
+    WCoinP: "WCoin (P)（历史）"
   };
 
   function summarizeEntry(e) {

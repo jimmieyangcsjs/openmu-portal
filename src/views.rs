@@ -116,6 +116,7 @@ pub fn layout(ctx: &LayoutCtx<'_>, body: &str) -> String {
           <li><a href="/ranking"{}>{}<span>排行榜</span></a></li>
           <li><a href="/events"{}>{}<span>活动预告</span></a></li>
           <li><a href="/drops"{}>{}<span>掉落与图鉴</span></a></li>
+          <li><a href="/settings"{}>{}<span>当前设置</span></a></li>
           <li><a href="/redeem"{}>{}<span>兑换码</span></a></li>
           {auth_items}
         </ul>
@@ -144,6 +145,8 @@ pub fn layout(ctx: &LayoutCtx<'_>, body: &str) -> String {
         icons::calendar(15),
         aria_current(ctx.active, "drops"),
         icons::book(15),
+        aria_current(ctx.active, "settings"),
+        icons::sliders(15),
         aria_current(ctx.active, "redeem"),
         icons::ticket(15),
         esc(&ctx.settings.client_version),
@@ -740,19 +743,39 @@ pub fn account_page(
     }
 
     if let Some(cs) = cash_shop {
+        let legacy_sub = if cs.w_coin_c > 0 || cs.w_coin_p > 0 {
+            format!(
+                "历史余额：WCoinC {} · WCoinP {}",
+                format_number(cs.w_coin_c),
+                format_number(cs.w_coin_p)
+            )
+        } else {
+            "全服统一货币（原哥布林币）· 按 X 键打开商城".to_string()
+        };
         let _ = write!(
             body,
-            r#"<div class="stat-card"><div class="label">WCoin (C) 积分</div><div class="value gold">{}</div><div class="sub">最近存档余额</div></div>
-<div class="stat-card"><div class="label">WCoin (P) 绑定币</div><div class="value green">{}</div><div class="sub">最近存档余额</div></div>
-<div class="stat-card"><div class="label">哥布林积分</div><div class="value amber">{}</div><div class="sub">最近存档余额</div></div>"#,
-            format_number(cs.w_coin_c),
-            format_number(cs.w_coin_p),
+            r#"<div class="stat-card" style="grid-column:span 2"><div class="label">小霸王币余额（统一货币）</div><div class="value gold">{}</div><div class="sub">{legacy_sub}</div></div>"#,
             format_number(cs.goblin_points)
         );
+    } else if let Some(ast) = assets {
+        let legacy_sub = if ast.w_coin_c > 0 || ast.w_coin_p > 0 {
+            format!(
+                "历史余额：WCoinC {} · WCoinP {}",
+                format_number(ast.w_coin_c as i64),
+                format_number(ast.w_coin_p as i64)
+            )
+        } else {
+            "实时读取游戏内积分 · 按 X 键打开商城使用".to_string()
+        };
+        let _ = write!(
+            body,
+            r#"<div class="stat-card" style="grid-column:span 2"><div class="label">小霸王币余额（游戏内积分）</div><div class="value gold">{}</div><div class="sub">{legacy_sub}</div></div>"#,
+            format_number(ast.goblin_points as i64)
+        );
     } else if has_cashshop_key {
-        body.push_str(r#"<div class="stat-card" style="grid-column:span 2"><div class="label">商城资产</div><div class="sub" style="margin-top:8px">暂未读取到余额，请稍后刷新或进入游戏商城查看。</div></div>"#);
+        body.push_str(r#"<div class="stat-card" style="grid-column:span 2"><div class="label">小霸王币余额</div><div class="sub" style="margin-top:8px">暂未读取到余额，请稍后刷新或进入游戏商城查看。</div></div>"#);
     } else {
-        body.push_str(r#"<div class="stat-card" style="grid-column:span 2"><div class="label">商城资产说明</div><div class="sub" style="margin-top:8px">兑换码发放的 WCoinC / WCoinP / 哥布林积分将在您下次打开游戏内商城（按 X 键）时自动到账。</div></div>"#);
+        body.push_str(r#"<div class="stat-card" style="grid-column:span 2"><div class="label">商城资产说明</div><div class="sub" style="margin-top:8px">兑换码发放的<strong>小霸王币</strong>（原哥布林币）将在您下次打开游戏内商城（按 X 键）时自动到账。<a href="/settings#xshop">查看 X 店在售清单 →</a></div></div>"#);
     }
     body.push_str("</div>");
 
@@ -1036,7 +1059,8 @@ pub fn redeem_page(
 <div class="card" style="max-width:860px;margin-inline:auto">
   <h3>{}<span>兑换与防吞码安全说明</span></h3>
   <ul style="margin:0;padding-left:20px;color:var(--muted);font-size:0.9rem;display:grid;gap:6px">
-    <li>支持 <strong>WCoin (C) / WCoin (P) / 哥布林积分</strong>、<strong>游戏金币 (Zen)</strong> 与 <strong>装备 / 宝石 / 套装 / 镶嵌物品</strong>组合礼包。</li>
+    <li>全服已统一单币制：积分奖励仅发放<strong>小霸王币</strong>（原哥布林币），同时支持<strong>游戏金币 (Zen)</strong> 与<strong>装备 / 宝石 / 套装 / 镶嵌物品</strong>组合礼包。</li>
+    <li>小霸王币可在游戏内按 <strong>X 键</strong>打开商城选购 98 款道具与 7/30 天持久 Buff；<a href="/settings#xshop">点此浏览当前 X 店全部商品与价格 →</a></li>
     <li>包含游戏内道具或金币时，您可在确认前自选发放至<strong>「公共仓库」</strong>或<strong>「指定角色背包」</strong>（角色绑定物品将自动锁定为指定角色背包）。</li>
     <li>确认前系统自动检测账号离线状态与 2D 网格空间碰撞；若空间不足或账号在线将直接拦截并提示，<strong>绝不消耗任何兑换码</strong>。</li>
   </ul>
@@ -1383,7 +1407,7 @@ pub fn admin_overview_page(
   <div class="stat-card"><div class="label">可用 / 总兑换码{}</div><div class="value">{} <span style="font-size:0.95rem;color:var(--muted)">/ {}</span></div><div class="sub">今日成功兑换 {} 笔</div></div>
   <div class="stat-card"><div class="label">累计核销成功{}</div><div class="value gold">{}</div><div class="sub">已启用公告 {} 条</div></div>
   <div class="stat-card"><div class="label">待核对异常{}</div><div class="value {}">{}</div><div class="sub">可在日志页幂等重试</div></div>
-  <div class="stat-card"><div class="label">累计发放 WCoinC{}</div><div class="value" style="font-size:1.25rem">{}</div><div class="sub">P: {} · 哥布林: {}</div></div>
+  <div class="stat-card"><div class="label">累计发放小霸王币{}</div><div class="value" style="font-size:1.25rem">{}</div><div class="sub">含组合礼包内币额{}</div></div>
 </div>"#,
         icons::users(14),
         icons::ticket(14),
@@ -1397,9 +1421,12 @@ pub fn admin_overview_page(
         if stats.uncertain_logs > 0 { "amber" } else { "" },
         stats.uncertain_logs,
         icons::coins(14),
-        format_number(stats.granted_wc_c),
-        format_number(stats.granted_wc_p),
-        format_number(stats.granted_gp)
+        format_number(stats.granted_gp),
+        if stats.granted_wc_c > 0 || stats.granted_wc_p > 0 {
+            format!(" · 旧W币 C:{}/P:{}", format_number(stats.granted_wc_c), format_number(stats.granted_wc_p))
+        } else {
+            String::new()
+        }
     );
 
     let chart_svg = render_trend_svg(trend);
@@ -1622,16 +1649,14 @@ pub fn admin_codes_page(
     let _ = write!(
         body,
         r#"<details class="card" style="padding:14px 18px">
-  <summary style="cursor:pointer;font-weight:700">{} 快速生成纯商城币兑换码（经典模式）</summary>
+  <summary style="cursor:pointer;font-weight:700">{} 快速生成纯「小霸王币」兑换码（经典模式）</summary>
   <form method="post" action="/admin/codes/generate" style="margin-top:12px">
     <input type="hidden" name="csrf" value="{}">
     <div class="form-row">
       <div class="field">
-        <label for="coin_type">奖励币种</label>
+        <label for="coin_type">统一货币</label>
         <select id="coin_type" name="coin_type">
-          <option value="WCoinC">WCoin (C) 积分</option>
-          <option value="WCoinP">WCoin (P) 绑定币</option>
-          <option value="GoblinPoints">哥布林积分</option>
+          <option value="GoblinPoints" selected>小霸王币（原哥布林币）</option>
         </select>
       </div>
       <div class="field">
@@ -1713,12 +1738,12 @@ pub fn admin_codes_page(
     </select>
     <select name="coin">
       <option value=""{}>全部类型</option>
-      <option value="WCoinC"{}>WCoinC</option>
-      <option value="WCoinP"{}>WCoinP</option>
-      <option value="GoblinPoints"{}>GoblinPoints</option>
+      <option value="GoblinPoints"{}>小霸王币</option>
       <option value="Bundle"{}>组合礼包</option>
       <option value="Item"{}>道具装备</option>
       <option value="Zen"{}>金币 Zen</option>
+      <option value="WCoinC"{}>WCoinC（历史）</option>
+      <option value="WCoinP"{}>WCoinP（历史）</option>
     </select>
     <select name="note">{note_opts}</select>
     <button type="submit" class="btn btn-sm btn-primary">{}<span>筛选</span></button>
@@ -1751,12 +1776,12 @@ pub fn admin_codes_page(
         if filter.status == "disabled" { " selected" } else { "" },
         if filter.status == "expired" { " selected" } else { "" },
         if filter.coin_type.is_empty() { " selected" } else { "" },
-        if filter.coin_type == "WCoinC" { " selected" } else { "" },
-        if filter.coin_type == "WCoinP" { " selected" } else { "" },
         if filter.coin_type == "GoblinPoints" { " selected" } else { "" },
         if filter.coin_type == "Bundle" { " selected" } else { "" },
         if filter.coin_type == "Item" { " selected" } else { "" },
         if filter.coin_type == "Zen" { " selected" } else { "" },
+        if filter.coin_type == "WCoinC" { " selected" } else { "" },
+        if filter.coin_type == "WCoinP" { " selected" } else { "" },
         icons::search(14),
         esc(ctx.csrf),
         esc(ctx.csrf),
@@ -1995,14 +2020,14 @@ pub fn admin_grants_page(
         body,
         r#"<div class="grid grid-2">
   <section class="card">
-    <div class="card-head"><h2>{}<span>手动发放商城币</span></h2></div>
-    <p class="muted">直接向指定游戏账号发放积分，系统自动生成唯一流水号防重复。</p>
+    <div class="card-head"><h2>{}<span>手动发放小霸王币</span></h2></div>
+    <p class="muted">直接向指定游戏账号发放统一货币「小霸王币」，系统自动生成唯一流水号防重复。</p>
     <form method="post" action="/admin/grant">
       <input type="hidden" name="csrf" value="{}">
       <input type="hidden" name="mode" value="grant">
       <div class="field"><label for="grant_login">目标游戏账号</label><input type="text" id="grant_login" name="login_name" value="{}" maxlength="10" required placeholder="输入精确的登录账号"></div>
       <div class="form-row">
-        <div class="field"><label for="grant_coin">币种</label><select id="grant_coin" name="coin_type"><option value="WCoinC">WCoin (C) 积分</option><option value="WCoinP">WCoin (P) 绑定币</option><option value="GoblinPoints">哥布林积分</option></select></div>
+        <div class="field"><label for="grant_coin">币种</label><select id="grant_coin" name="coin_type"><option value="GoblinPoints" selected>小霸王币（统一货币）</option></select></div>
         <div class="field"><label for="grant_amount">发放数量</label><input type="number" id="grant_amount" name="amount" min="1" max="10000000" value="500" required></div>
       </div>
       <div class="field"><label for="grant_reason">发放原因</label><input type="text" id="grant_reason" name="reason" maxlength="120" value="管理员活动奖励"></div>
@@ -2010,14 +2035,14 @@ pub fn admin_grants_page(
     </form>
   </section>
   <section class="card">
-    <div class="card-head"><h2>{}<span>手动扣除商城币</span></h2></div>
+    <div class="card-head"><h2>{}<span>手动扣除小霸王币</span></h2></div>
     <p class="muted">用于误发回收或违规处罚，最低扣至 0（需弹窗二次确认）。</p>
-    <form method="post" action="/admin/grant" data-confirm-title="确认扣除玩家资产" data-confirm="即将从目标账号扣除指定数量的商城币，操作将写入审计日志。确认执行？" data-confirm-label="确认扣除">
+    <form method="post" action="/admin/grant" data-confirm-title="确认扣除玩家资产" data-confirm="即将从目标账号扣除指定数量的小霸王币，操作将写入审计日志。确认执行？" data-confirm-label="确认扣除">
       <input type="hidden" name="csrf" value="{}">
       <input type="hidden" name="mode" value="deduct">
       <div class="field"><label for="ded_login">目标游戏账号</label><input type="text" id="ded_login" name="login_name" value="{}" maxlength="10" required placeholder="输入精确的登录账号"></div>
       <div class="form-row">
-        <div class="field"><label for="ded_coin">币种</label><select id="ded_coin" name="coin_type"><option value="WCoinC">WCoin (C) 积分</option><option value="WCoinP">WCoin (P) 绑定币</option><option value="GoblinPoints">哥布林积分</option></select></div>
+        <div class="field"><label for="ded_coin">币种</label><select id="ded_coin" name="coin_type"><option value="GoblinPoints" selected>小霸王币（统一货币）</option></select></div>
         <div class="field"><label for="ded_amount">扣除数量（填正数）</label><input type="number" id="ded_amount" name="amount" min="1" max="10000000" value="100" required></div>
       </div>
       <div class="field"><label for="ded_reason">扣除原因</label><input type="text" id="ded_reason" name="reason" maxlength="120" value="误发回收"></div>
@@ -2058,13 +2083,12 @@ pub fn admin_grants_page(
                 let _ = write!(
                     body,
                     r#"<div class="grid grid-3" style="margin-bottom:14px">
-  <div class="stat-card"><div class="label">WCoin (C)</div><div class="value gold">{}</div></div>
-  <div class="stat-card"><div class="label">WCoin (P)</div><div class="value green">{}</div></div>
-  <div class="stat-card"><div class="label">哥布林积分</div><div class="value amber">{}</div></div>
+  <div class="stat-card" style="grid-column:span 2"><div class="label">小霸王币余额（统一货币）</div><div class="value gold">{}</div></div>
+  <div class="stat-card"><div class="label">历史 W币 C / P（已停用）</div><div class="value muted" style="font-size:1.1rem">{} / {}</div></div>
 </div>"#,
+                    format_number(cs.goblin_points),
                     format_number(cs.w_coin_c),
-                    format_number(cs.w_coin_p),
-                    format_number(cs.goblin_points)
+                    format_number(cs.w_coin_p)
                 );
                 if !cs.grants.is_empty() {
                     body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="adm-cs-cap" class="table-wrapper"><table><caption id="adm-cs-cap">该账号最近商城币发放明细</caption><thead><tr><th>币种</th><th>金额</th><th>原因</th><th>操作者</th><th>时间</th><th>状态</th></tr></thead><tbody>"#);
@@ -2327,9 +2351,9 @@ pub fn admin_announcements_page(
           <select id="st_rst_ft" name="stat_reset_fee_type">
             <option value="free"{}>免费（默认）</option>
             <option value="Zen"{}>金币 (Zen)</option>
-            <option value="WCoinC"{}>WCoin (C)</option>
-            <option value="WCoinP"{}>WCoin (P)</option>
-            <option value="GoblinPoints"{}>哥布林积分</option>
+            <option value="GoblinPoints"{}>小霸王币</option>
+            <option value="WCoinC"{}>WCoin (C)（历史）</option>
+            <option value="WCoinP"{}>WCoin (P)（历史）</option>
           </select>
         </div>
         <div class="field">
@@ -2343,8 +2367,8 @@ pub fn admin_announcements_page(
           <select id="st_pk_ft" name="clear_pk_fee_type">
             <option value="free"{}>免费（默认）</option>
             <option value="Zen"{}>金币 (Zen)</option>
-            <option value="WCoinC"{}>WCoin (C)</option>
-            <option value="GoblinPoints"{}>哥布林积分</option>
+            <option value="GoblinPoints"{}>小霸王币</option>
+            <option value="WCoinC"{}>WCoin (C)（历史）</option>
           </select>
         </div>
         <div class="field">
@@ -2381,14 +2405,14 @@ pub fn admin_announcements_page(
         s.daily_stat_reset_limit,
         if s.stat_reset_fee_type == "free" { " selected" } else { "" },
         if s.stat_reset_fee_type == "Zen" { " selected" } else { "" },
+        if s.stat_reset_fee_type == "GoblinPoints" { " selected" } else { "" },
         if s.stat_reset_fee_type == "WCoinC" { " selected" } else { "" },
         if s.stat_reset_fee_type == "WCoinP" { " selected" } else { "" },
-        if s.stat_reset_fee_type == "GoblinPoints" { " selected" } else { "" },
         s.stat_reset_fee_amount,
         if s.clear_pk_fee_type == "free" { " selected" } else { "" },
         if s.clear_pk_fee_type == "Zen" { " selected" } else { "" },
-        if s.clear_pk_fee_type == "WCoinC" { " selected" } else { "" },
         if s.clear_pk_fee_type == "GoblinPoints" { " selected" } else { "" },
+        if s.clear_pk_fee_type == "WCoinC" { " selected" } else { "" },
         s.clear_pk_fee_amount,
         s.live_map_refresh_secs
     );
@@ -2596,8 +2620,8 @@ pub fn admin_accounts_page(
   <div class="stat-card"><div class="label">游戏账号总数{}</div><div class="value">{}</div><div class="sub">正常 {} · 封禁 {} · GM {}</div></div>
   <div class="stat-card"><div class="label">游戏角色总数{}</div><div class="value green">{}</div><div class="sub">现有战盟 {} 个</div></div>
   <div class="stat-card"><div class="label">今日新注册{}</div><div class="value gold">{}</div><div class="sub">北京时间当日</div></div>
-  <div class="stat-card"><div class="label">全服 WCoinC{}</div><div class="value" style="font-size:1.25rem">{}</div><div class="sub">玩家存档余额汇总</div></div>
-  <div class="stat-card"><div class="label">P 币 / 哥布林积分{}</div><div class="value amber" style="font-size:1.1rem">{}</div><div class="sub">哥布林: {}</div></div>
+  <div class="stat-card"><div class="label">全服小霸王币{}</div><div class="value gold" style="font-size:1.25rem">{}</div><div class="sub">玩家存档余额汇总</div></div>
+  <div class="stat-card"><div class="label">历史 W币 C / P{}</div><div class="value muted" style="font-size:1.05rem">{} / {}</div><div class="sub">已停用</div></div>
 </div>"#,
             icons::users(14),
             format_number(st.total_accounts),
@@ -2610,10 +2634,10 @@ pub fn admin_accounts_page(
             icons::plus(14),
             st.today_registrations,
             icons::coins(14),
-            format_number(st.total_wc_c),
+            format_number(st.total_gp),
             icons::coins(14),
-            format_number(st.total_wc_p),
-            format_number(st.total_gp)
+            format_number(st.total_wc_c),
+            format_number(st.total_wc_p)
         );
     }
 
@@ -2681,7 +2705,7 @@ pub fn admin_accounts_page(
     if rows.is_empty() {
         body.push_str(r#"<div class="empty">没有符合筛选条件的游戏账号。</div>"#);
     } else {
-        body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="acc-list-cap" class="table-wrapper"><table><caption id="acc-list-cap">OpenMU 游戏账号全量分页列表</caption><thead><tr><th><input type="checkbox" aria-label="全选本页账号" onchange="toggleSelectAllCodes(this)"> 账号名</th><th>状态</th><th>邮箱</th><th>角色数 / 最高级</th><th>WCoinC / P / 哥布林</th><th>注册时间</th><th>最近登录</th><th>操作</th></tr></thead><tbody>"#);
+        body.push_str(r#"<div tabindex="0" role="region" aria-labelledby="acc-list-cap" class="table-wrapper"><table><caption id="acc-list-cap">OpenMU 游戏账号全量分页列表</caption><thead><tr><th><input type="checkbox" aria-label="全选本页账号" onchange="toggleSelectAllCodes(this)"> 账号名</th><th>状态</th><th>邮箱</th><th>角色数 / 最高级</th><th>小霸王币（旧C/P）</th><th>注册时间</th><th>最近登录</th><th>操作</th></tr></thead><tbody>"#);
         for a in rows {
             let enc_login = urlencoding::encode(&a.login_name);
             let mail = if a.email.is_empty() { "-" } else { &a.email };
@@ -2692,7 +2716,7 @@ pub fn admin_accounts_page(
   <td data-label="状态">{}</td>
   <td data-label="邮箱" style="max-width:180px;word-break:break-all">{}</td>
   <td data-label="角色" class="mono">{} 个 / Lv.{}</td>
-  <td data-label="币余额" class="mono">{} / {} / {}</td>
+  <td data-label="币余额" class="mono"><strong>{}</strong> <span class="muted">({}/{})</span></td>
   <td data-label="注册" class="mono">{}</td>
   <td data-label="最近登录" class="mono">{}</td>
   <td data-label="操作"><div class="actions-cell">
@@ -2711,9 +2735,9 @@ pub fn admin_accounts_page(
                 esc(mail),
                 a.char_count,
                 a.max_level,
+                format_number(a.goblin_points as i64),
                 format_number(a.w_coin_c as i64),
                 format_number(a.w_coin_p as i64),
-                format_number(a.goblin_points as i64),
                 esc(&fmt_dt_bj(&a.registration_date)),
                 esc(&fmt_dt_bj(&a.last_seen_date)),
                 esc(&a.login_name),
@@ -2801,7 +2825,7 @@ pub fn admin_account_detail_page(
 
 <div class="kv-grid" style="margin-bottom:18px">
   <div class="kv-item"><div class="k">账号状态</div><div class="v">{}</div></div>
-  <div class="kv-item"><div class="k">WCoin (C) / WCoin (P) / 哥布林</div><div class="v mono">{} / {} / {}</div></div>
+  <div class="kv-item"><div class="k">小霸王币（旧 WCoinC / P）</div><div class="v mono">{} <span class="muted">({} / {})</span></div></div>
   <div class="kv-item"><div class="k">仓库金币 (Zen)</div><div class="v mono">{vault_money_str}</div></div>
   <div class="kv-item"><div class="k">禁言状态</div><div class="v">{}</div></div>
   <div class="kv-item"><div class="k">注册时间（北京时间）</div><div class="v mono">{}</div></div>
@@ -2811,9 +2835,9 @@ pub fn admin_account_detail_page(
         esc(&acc.login_name),
         acc.id,
         account_state_code_badge(acc.state),
+        format_number(acc.goblin_points as i64),
         format_number(acc.w_coin_c as i64),
         format_number(acc.w_coin_p as i64),
-        format_number(acc.goblin_points as i64),
         esc(&chat_ban_str),
         esc(&fmt_dt_bj(&acc.registration_date)),
         esc(&fmt_dt_bj(&acc.last_seen_date))

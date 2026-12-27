@@ -273,6 +273,38 @@ pub fn validate_email(email: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// 严格对齐 OpenMU-YANG ChineseLocalizationSupport.cs & mu-client-zh 0005-support-zh-cn-names 规则：
+/// - 不可包含空白、控制字符或 U+FFFD；
+/// - UTF-8 总字节数 ≤ 10（汉字占 3 字节，最多 3 个汉字）；
+/// - 纯英文/数字需 3～10 个字符；
+/// - 含中文时需 2～10 个字符，仅允许中英文字母与数字，且至少包含 1 个简体/CJK 汉字（U+4E00..=U+9FFF）。
+pub fn validate_character_name_zh(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("角色名不能为空。");
+    }
+    if name.contains('\u{FFFD}') || name.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("角色名不可包含空格或控制字符。");
+    }
+    if name.len() > 10 {
+        return Err("角色名过长：UTF-8 总长度不可超过 10 字节（最多 3 个汉字，或混合总计 ≤10 字节）。");
+    }
+    let is_cjk = |c: char| ('\u{4E00}'..='\u{9FFF}').contains(&c);
+    let is_ascii_alnum = |c: char| c.is_ascii_alphanumeric();
+    if !name.chars().all(|c| is_ascii_alnum(c) || is_cjk(c)) {
+        return Err("角色名仅允许使用简体汉字（U+4E00~U+9FFF）、英文字母和数字，不可包含标点或特殊符号。");
+    }
+    let char_count = name.chars().count();
+    let has_cjk = name.chars().any(is_cjk);
+    if has_cjk {
+        if !(2..=10).contains(&char_count) {
+            return Err("含中文的角色名至少需要 2 个字符（最多 3 个汉字）。");
+        }
+    } else if !(3..=10).contains(&char_count) {
+        return Err("纯英文/数字角色名长度需为 3～10 个字符。");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -316,5 +348,23 @@ mod tests {
         assert!(!limiter.check("1.2.3.4:hero", 8, win));
         assert!(limiter.check("1.2.3.4:other", 8, win));
         assert!(limiter.check("5.6.7.8:hero", 8, win));
+    }
+
+    #[test]
+    fn validate_character_name_zh_matches_openmu_utf8_rules() {
+        assert!(validate_character_name_zh("小霸王").is_ok()); // 9 bytes, 3 chars
+        assert!(validate_character_name_zh("勇者").is_ok()); // 6 bytes, 2 chars
+        assert!(validate_character_name_zh("王1").is_ok()); // 4 bytes, 2 chars
+        assert!(validate_character_name_zh("剑神999").is_ok()); // 9 bytes
+        assert!(validate_character_name_zh("Hero01").is_ok());
+        assert!(validate_character_name_zh("ABCDEFGHIJ").is_ok());
+
+        assert!(validate_character_name_zh("小霸王啊").is_err()); // 12 bytes > 10
+        assert!(validate_character_name_zh("小霸王12").is_err()); // 11 bytes > 10
+        assert!(validate_character_name_zh("王").is_err()); // 1 char
+        assert!(validate_character_name_zh("ab").is_err()); // 2 ASCII chars < 3
+        assert!(validate_character_name_zh("Abcdefghijk").is_err()); // 11 ASCII > 10
+        assert!(validate_character_name_zh("勇者 1").is_err()); // space
+        assert!(validate_character_name_zh("勇者!").is_err()); // symbol
     }
 }

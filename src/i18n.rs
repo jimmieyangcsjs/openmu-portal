@@ -62,18 +62,18 @@ pub fn format_number(n: i64) -> String {
 
 pub fn coin_type_label(coin_type: &str) -> &'static str {
     match coin_type {
-        "WCoinC" => "WCoin (C) 积分",
-        "WCoinP" => "WCoin (P) 绑定币",
-        "GoblinPoints" => "哥布林积分",
+        "GoblinPoints" => "小霸王币",
+        "WCoinC" => "WCoin (C)（历史）",
+        "WCoinP" => "WCoin (P)（历史）",
         _ => "未知币种",
     }
 }
 
 pub fn coin_type_short(coin_type: &str) -> &'static str {
     match coin_type {
-        "WCoinC" => "WCoinC",
-        "WCoinP" => "WCoinP",
-        "GoblinPoints" => "GoblinPoints",
+        "GoblinPoints" => "小霸王币",
+        "WCoinC" => "WCoinC(旧)",
+        "WCoinP" => "WCoinP(旧)",
         _ => "未知",
     }
 }
@@ -485,6 +485,8 @@ mod tests {
         assert_eq!(item_name_zh(Some(12), Some(36), "Wing of Storm", &empty), "暴风之翼");
         assert_eq!(option_type_zh("Jewel of Harmony Option"), "再生强化");
         assert_eq!(option_type_zh("Socket Bonus Option"), "荧光套装奖励");
+        assert_eq!(coin_type_label("GoblinPoints"), "小霸王币");
+        assert_eq!(coin_type_short("GoblinPoints"), "小霸王币");
         assert_eq!(attribute_name_zh("Maximum Health"), "最大生命值");
         assert_eq!(attribute_name_zh("Excellent Damage Chance"), "卓越一击概率");
         assert_eq!(ancient_set_zh("Hyon", &empty), "汉斯的龙王");

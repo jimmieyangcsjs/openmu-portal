@@ -1377,6 +1377,29 @@ impl Db {
                 _ => {}
             }
         }
+        // 将组合礼包（Bundle/Zen/Item）内包含的商城币金额一并计入累计发放 KPI（避免漏算小霸王币）
+        let bundle_payloads: Vec<(String,)> = sqlx::query_as(
+            "SELECT reward_payload FROM redeem_logs WHERE status = 'succeeded' AND coin_type IN ('Bundle', 'Zen', 'Item') AND reward_payload <> '' LIMIT 5000",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        for (raw,) in bundle_payloads {
+            if let Ok(entries) = serde_json::from_str::<Vec<crate::redeem::RewardEntry>>(&raw) {
+                for entry in entries {
+                    if let crate::redeem::RewardEntry::Coin { coin_type, amount } = entry {
+                        if amount > 0 {
+                            match coin_type.as_str() {
+                                "WCoinC" => stats.granted_wc_c += amount as i64,
+                                "WCoinP" => stats.granted_wc_p += amount as i64,
+                                "GoblinPoints" => stats.granted_gp += amount as i64,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(stats)
     }
 

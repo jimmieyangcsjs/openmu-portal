@@ -253,6 +253,9 @@ pub struct PgPlayerCharWorkbench {
     pub stats: CurrentStats,
     pub quest_bonus_points: i32,
     pub equipped_reqs: Vec<EquippedItemReq>,
+    pub goblin_points: i32,
+    pub w_coin_c: i32,
+    pub w_coin_p: i32,
 }
 
 #[derive(Debug, Clone)]
@@ -273,6 +276,9 @@ pub struct PgAccountAssets {
     pub is_vault_extended: bool,
     pub vault_money: i64,
     pub total_char_money: i64,
+    pub goblin_points: i32,
+    pub w_coin_c: i32,
+    pub w_coin_p: i32,
     pub jewel_counts: Vec<(String, i64)>,
     pub recent_items: Vec<PgAssetItemRow>,
 }
@@ -1434,6 +1440,9 @@ impl OpenMuPg {
             position_x: i16,
             position_y: i16,
             guild_name: Option<String>,
+            goblin_points: i32,
+            w_coin_c: i32,
+            w_coin_p: i32,
         }
         let ch: Option<Row> = sqlx::query_as(
             r#"
@@ -1457,7 +1466,10 @@ impl OpenMuPg {
                 gm."Name" AS map_name,
                 c."PositionX" AS position_x,
                 c."PositionY" AS position_y,
-                g."Name" AS guild_name
+                g."Name" AS guild_name,
+                a."GoblinPoints" AS goblin_points,
+                a."WCoinC" AS w_coin_c,
+                a."WCoinP" AS w_coin_p
             FROM data."Character" c
             JOIN data."Account" a ON a."Id" = c."AccountId"
             LEFT JOIN config."CharacterClass" cc ON cc."Id" = c."CharacterClassId"
@@ -1592,6 +1604,9 @@ impl OpenMuPg {
             stats,
             quest_bonus_points: completed_quest_pts + marlon_est,
             equipped_reqs,
+            goblin_points: r.goblin_points,
+            w_coin_c: r.w_coin_c,
+            w_coin_p: r.w_coin_p,
         }))
     }
 
@@ -1601,9 +1616,26 @@ impl OpenMuPg {
         login_name: &str,
         overrides: &HashMap<(String, String), String>,
     ) -> Result<Option<PgAccountAssets>, String> {
-        let acc: Option<(Uuid, Option<Uuid>, bool, Option<i32>)> = sqlx::query_as(
+        #[derive(FromRow)]
+        struct AccAssetRow {
+            id: Uuid,
+            vault_id: Option<Uuid>,
+            is_vault_extended: bool,
+            vault_money: Option<i32>,
+            goblin_points: i32,
+            w_coin_c: i32,
+            w_coin_p: i32,
+        }
+        let acc: Option<AccAssetRow> = sqlx::query_as(
             r#"
-            SELECT a."Id", a."VaultId", a."IsVaultExtended", v."Money"
+            SELECT
+                a."Id" AS id,
+                a."VaultId" AS vault_id,
+                a."IsVaultExtended" AS is_vault_extended,
+                v."Money" AS vault_money,
+                a."GoblinPoints" AS goblin_points,
+                a."WCoinC" AS w_coin_c,
+                a."WCoinP" AS w_coin_p
             FROM data."Account" a
             LEFT JOIN data."ItemStorage" v ON v."Id" = a."VaultId"
             WHERE lower(a."LoginName") = lower($1)
@@ -1615,7 +1647,16 @@ impl OpenMuPg {
         .await
         .map_err(|e| format!("读取账号资产失败：{e}"))?;
 
-        let Some((acc_id, vault_id, is_vault_ext, vault_money)) = acc else {
+        let Some(AccAssetRow {
+            id: acc_id,
+            vault_id,
+            is_vault_extended: is_vault_ext,
+            vault_money,
+            goblin_points,
+            w_coin_c,
+            w_coin_p,
+        }) = acc
+        else {
             return Ok(None);
         };
 
@@ -1712,6 +1753,9 @@ impl OpenMuPg {
             is_vault_extended: is_vault_ext,
             vault_money: vault_money.unwrap_or(0) as i64,
             total_char_money,
+            goblin_points,
+            w_coin_c,
+            w_coin_p,
             jewel_counts,
             recent_items,
         }))
@@ -2204,6 +2248,58 @@ impl OpenMuPg {
         Ok((new_stats, out))
     }
 
+    /// 玩家自助修改角色名（须在调用前已完成 Fail-Closed 离线检测；事务内校验归属与全局唯一性）
+    pub async fn rename_character_atomic(
+        &self,
+        login_name: &str,
+        char_id: Uuid,
+        new_name: &str,
+    ) -> Result<String, String> {
+        let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
+        let row: Option<(Uuid, String)> = sqlx::query_as(
+            r#"
+            SELECT c."Id", c."Name"
+            FROM data."Character" c
+            JOIN data."Account" a ON a."Id" = c."AccountId"
+            WHERE c."Id" = $1 AND lower(a."LoginName") = lower($2)
+            FOR UPDATE OF c
+            "#,
+        )
+        .bind(char_id)
+        .bind(login_name.trim())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| format!("校验角色归属失败：{e}"))?;
+        let Some((_, old_name)) = row else {
+            let _ = tx.rollback().await;
+            return Err("未找到目标角色或该角色不属于当前登录账号。".to_string());
+        };
+        if old_name == new_name {
+            let _ = tx.rollback().await;
+            return Err("新角色名与当前角色名相同。".to_string());
+        }
+        let exists: Option<(i32,)> = sqlx::query_as(
+            r#"SELECT 1 FROM data."Character" WHERE lower("Name") = lower($1) AND "Id" <> $2 LIMIT 1"#,
+        )
+        .bind(new_name)
+        .bind(char_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| format!("检查角色名重名失败：{e}"))?;
+        if exists.is_some() {
+            let _ = tx.rollback().await;
+            return Err("该角色名已被其他玩家使用，请更换一个名称。".to_string());
+        }
+        sqlx::query(r#"UPDATE data."Character" SET "Name" = $2 WHERE "Id" = $1"#)
+            .bind(char_id)
+            .bind(new_name)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| format!("保存新角色名失败：{e}"))?;
+        tx.commit().await.map_err(|e| format!("提交改名事务失败：{e}"))?;
+        Ok(old_name)
+    }
+
     /// 玩家自助洗红名（可选原子扣 Zen）
     pub async fn player_clear_pk_atomic(&self, char_id: Uuid, zen_fee: i32) -> Result<(), String> {
         let mut tx = self.pool.begin().await.map_err(|e| e.to_string())?;
@@ -2467,6 +2563,121 @@ impl OpenMuPg {
         .fetch_all(&self.pool)
         .await
         .map_err(|e| format!("查询在线角色地图分布失败：{e}"))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LiveSettingsOverlay {
+    pub playtime_active: Option<bool>,
+    pub playtime_points: Option<i64>,
+    pub playtime_interval_minutes: Option<i64>,
+    pub playtime_include_offline: Option<bool>,
+    pub potion_durabilities: std::collections::HashMap<(i16, i16), i64>,
+    pub box_exc_max: Option<i64>,
+    pub box_exc_chance: Option<f64>,
+    pub xshop_for_sale_total: Option<i64>,
+    pub xshop_giftable_count: Option<i64>,
+    pub xshop_wcoin_count: Option<i64>,
+    pub xshop_prices: std::collections::HashMap<i32, i64>,
+}
+
+impl OpenMuPg {
+    /// 只读查询当前服务器生效的挂机赠币、药水叠加、宝箱卓越与 X 店实时价格，供 `/settings` 叠加显示。
+    pub async fn fetch_live_settings_overlay(&self) -> Result<LiveSettingsOverlay, String> {
+        let mut ov = LiveSettingsOverlay::default();
+
+        // 1. GoblinPointsForPlayTimePlugIn
+        let plugin_row: Option<(bool, Option<String>)> = sqlx::query_as(
+            r#"SELECT "IsActive", "CustomConfiguration" FROM config."PlugInConfiguration" WHERE "TypeId" = '29a6d015-a94b-4f96-a638-6134ddc9ed0c' LIMIT 1"#,
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("读取挂机插件配置失败：{e}"))?;
+        if let Some((active, cfg_opt)) = plugin_row {
+            ov.playtime_active = Some(active);
+            if let Some(raw) = cfg_opt {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    ov.playtime_points = v.get("Points").and_then(|x| x.as_i64());
+                    ov.playtime_include_offline =
+                        v.get("IncludeOfflineLeveling").and_then(|x| x.as_bool());
+                    if let Some(iv) = v.get("Interval").and_then(|x| x.as_str()) {
+                        let parts: Vec<i64> = iv.split(':').filter_map(|p| p.parse().ok()).collect();
+                        if parts.len() >= 2 {
+                            ov.playtime_interval_minutes = Some(parts[0] * 60 + parts[1]);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Elite potion stack durabilities
+        let pots: Vec<(i16, i16, i32)> = sqlx::query_as(
+            r#"SELECT "Group", "Number", "Durability"::int4 FROM config."ItemDefinition" WHERE "Group" = 14 AND "Number" IN (70, 71, 94, 133)"#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| format!("读取精华药水配置失败：{e}"))?;
+        for (g, n, d) in pots {
+            ov.potion_durabilities.insert((g, n), d as i64);
+        }
+
+        // 3. Box excellent overrides (sample across the 7 target drop groups)
+        let exc_row: Option<(Option<i32>, Option<f64>)> = sqlx::query_as(
+            r#"
+            SELECT
+                MAX("ExcellentOptionsMaximumOptionsPerItem")::int4,
+                MAX("ExcellentOptionsAddChance")::float8
+            FROM config."ItemDropItemGroup"
+            WHERE "Description" ILIKE 'Box of Kundun%'
+               OR "Description" ILIKE 'Golden Box - Excellent Items%'
+               OR "Description" ILIKE 'Silver Box - Excellent Items%'
+            "#,
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("读取宝箱卓越规则失败：{e}"))?;
+        if let Some((m, c)) = exc_row {
+            ov.box_exc_max = m.map(|x| x as i64);
+            ov.box_exc_chance = c;
+        }
+
+        // 4. CashShop live summary & price options
+        let cs_sum: Option<(i64, i64, i64)> = sqlx::query_as(
+            r#"
+            SELECT
+                COUNT(*)::bigint,
+                COUNT(*) FILTER (WHERE "IsGiftable" = true)::bigint,
+                COUNT(*) FILTER (WHERE "CoinType" IN (0, 1))::bigint
+            FROM config."CashShopPackage"
+            WHERE "IsForSale" = true
+            "#,
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| format!("读取 X 店汇总失败：{e}"))?;
+        if let Some((tot, gift, wcoin)) = cs_sum {
+            ov.xshop_for_sale_total = Some(tot);
+            ov.xshop_giftable_count = Some(gift);
+            ov.xshop_wcoin_count = Some(wcoin);
+        }
+
+        let price_rows: Vec<(i32, i32)> = sqlx::query_as(
+            r#"
+            SELECT pr."PriceSequence"::int4, pr."Price"::int4
+            FROM config."CashShopProduct" pr
+            JOIN config."CashShopPackage" pk ON pk."Id" = pr."CashShopPackageId"
+            WHERE pk."IsForSale" = true
+            LIMIT 500
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .unwrap_or_default();
+        for (seq, price) in price_rows {
+            ov.xshop_prices.insert(seq, price as i64);
+        }
+
+        Ok(ov)
     }
 }
 

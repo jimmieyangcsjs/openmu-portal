@@ -44,6 +44,7 @@ pub struct AppState {
     pub account_cache: Mutex<HashMap<String, (WebsiteAccount, Instant)>>,
     pub generated_cache: Mutex<HashMap<String, (Vec<String>, Instant)>>,
     pub launcher_cache: Mutex<Option<(crate::launcher_api::LauncherBootstrap, Instant)>>,
+    pub settings_cache: Mutex<Option<(crate::settings_page::CachedSettingsPayload, Instant)>>,
 }
 
 impl AppState {
@@ -992,8 +993,8 @@ pub async fn admin_generate_codes_post(
     if !constant_time_str_eq(&admin_sess.csrf, &form.csrf) {
         return redirect_with_msg("/admin/codes", "err", "请求校验失败，请刷新页面重试。");
     }
-    if !matches!(form.coin_type.as_str(), "WCoinC" | "WCoinP" | "GoblinPoints") {
-        return redirect_with_msg("/admin/codes", "err", "不支持的币种。");
+    if form.coin_type != "GoblinPoints" {
+        return redirect_with_msg("/admin/codes", "err", "全服已统一为「小霸王币」（GoblinPoints），不再支持生成 WCoinC / WCoinP 兑换码。");
     }
     if form.amount <= 0 || form.amount > 10_000_000 {
         return redirect_with_msg("/admin/codes", "err", "单次奖励数量必须在 1～10000000 之间。");
@@ -1033,7 +1034,7 @@ pub async fn admin_generate_codes_post(
                 .db
                 .log_audit(
                     "批量生成兑换码",
-                    &format!("{count} 个 {coin_type}"),
+                    &format!("{count} 个 {}", crate::i18n::coin_type_label(&coin_type)),
                     &format!("单次面额 {amount}，备注：{}", if note_clean.is_empty() { "-" } else { &note_clean }),
                     &ip,
                 )
@@ -1435,8 +1436,8 @@ pub async fn admin_manual_grant_post(
     if let Err(e) = validate_login_name(login) {
         return redirect_with_msg("/admin/grants", "err", e);
     }
-    if !matches!(form.coin_type.as_str(), "WCoinC" | "WCoinP" | "GoblinPoints") {
-        return redirect_with_msg("/admin/grants", "err", "不支持的币种。");
+    if form.coin_type != "GoblinPoints" {
+        return redirect_with_msg("/admin/grants", "err", "全服已统一为「小霸王币」（GoblinPoints），不再支持直发或扣除 WCoinC / WCoinP。");
     }
     if form.amount <= 0 || form.amount > 10_000_000 {
         return redirect_with_msg("/admin/grants", "err", "变动数量必须在 1～10000000 之间。");
@@ -1467,15 +1468,16 @@ pub async fn admin_manual_grant_post(
                 .db
                 .record_manual_grant(login, &form.coin_type, signed_amount, &reference, gid.as_deref(), "succeeded", None)
                 .await;
+            let label = crate::i18n::coin_type_label(&form.coin_type);
             state
                 .db
-                .log_audit(audit_action, login, &format!("{signed_amount:+} {} ({reason})", form.coin_type), &ip)
+                .log_audit(audit_action, login, &format!("{signed_amount:+} {label} ({reason})"), &ip)
                 .await;
             let verb = if is_deduct { "扣除" } else { "发放" };
             redirect_with_msg(
                 "/admin/grants",
                 "ok",
-                &format!("已成功向 {login} {verb} {} {}。", form.amount, form.coin_type),
+                &format!("已成功向 {login} {verb} {} {label}。", form.amount),
             )
         }
         GrantOutcome::Rejected(err) => {

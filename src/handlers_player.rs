@@ -868,6 +868,78 @@ pub async fn character_preset_delete_post(
     }
 }
 
+#[derive(Deserialize)]
+pub struct RenameCharacterForm {
+    pub csrf: String,
+    pub new_name: String,
+}
+
+pub async fn character_rename_post(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Form(form): Form<RenameCharacterForm>,
+) -> Response {
+    let back = char_redirect_path(&name);
+    let Some(sess) = get_player_session(&state, &headers) else {
+        return Redirect::to("/login?next=/account").into_response();
+    };
+    if !constant_time_str_eq(&sess.csrf, &form.csrf) {
+        return redirect_with_msg(&back, "err", "请求校验失败，请刷新页面后重试。");
+    }
+    let ip = client_ip(&state, &headers, addr);
+    if !state
+        .limiter
+        .allow(&format!("c-ren:{ip}:{}", sess.login_name), 5, Duration::from_secs(300))
+    {
+        return redirect_with_msg(&back, "err", "改名操作过于频繁，请 5 分钟后再试。");
+    }
+    let new_name = form.new_name.trim();
+    if let Err(msg) = crate::security::validate_character_name_zh(new_name) {
+        return redirect_with_msg(&back, "err", msg);
+    }
+    let Some(ref pg) = state.pg else {
+        return redirect_with_msg(&back, "err", "服务器未配置 OPENMU_PG_URL，暂不可使用自助改名。");
+    };
+    if let Err(e) = ensure_player_offline(&state, &sess.login_name).await {
+        return redirect_with_msg(&back, "err", &e);
+    }
+
+    let catalog = state.catalog.snapshot();
+    let overrides = state.db.load_i18n_override_map().await.unwrap_or_default();
+    let ch = match pg
+        .get_player_character_detail(&sess.login_name, &name, &catalog, &overrides)
+        .await
+    {
+        Ok(Some(c)) => c,
+        Ok(None) => return redirect_with_msg("/account", "err", "未找到该角色或该角色不属于当前登录账号。"),
+        Err(e) => return redirect_with_msg(&back, "err", &e),
+    };
+
+    match pg.rename_character_atomic(&sess.login_name, ch.id, new_name).await {
+        Ok(old_name) => {
+            state.clear_account_snapshot(&sess.login_name);
+            let _ = state
+                .db
+                .log_player_action(
+                    &sess.login_name,
+                    &ch.id.to_string(),
+                    "rename",
+                    &format!("{old_name} -> {new_name}"),
+                )
+                .await;
+            let new_back = char_redirect_path(new_name);
+            redirect_with_msg(
+                &new_back,
+                "ok",
+                &format!("改名成功！角色「{old_name}」已更名为「{new_name}」，重新登录游戏即可生效。"),
+            )
+        }
+        Err(e) => redirect_with_msg(&back, "err", &format!("改名失败：{e}")),
+    }
+}
+
 pub async fn character_unstuck_post(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
