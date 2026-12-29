@@ -5,3 +5,5 @@ target
 *.db-shm
 *.db-wal
 data
+docs
+README.md
