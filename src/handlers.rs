@@ -2205,7 +2205,7 @@ pub async fn admin_account_update_post(
         }
     };
     let lang = if form.language_iso_code.trim().is_empty() {
-        "en"
+        "zh"
     } else {
         form.language_iso_code.trim()
     };
