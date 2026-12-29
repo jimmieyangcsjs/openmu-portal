@@ -385,7 +385,13 @@ git pull origin main
 docker build -t openmu-portal-local:latest .
 ```
 
-然后到 Portainer → **Stacks** → `openmu-portal` 点击 **Update the stack**（或进容器列表点 **Recreate**）。
+然后到 Portainer → **Stacks** → `openmu-portal` 点击 **Update the stack**（或进容器列表点 **Recreate**，**勿勾选 `Re-pull image`**）。
+
+> **Docker 构建加速与规范（`Dockerfile` / `.dockerignore`，`74e149d`）**
+> - **BuildKit 持久化缓存**：自动挂载 `portal-cargo-reg`（`/usr/local/cargo/registry`）、`portal-cargo-git`（`/usr/local/cargo/git`）与 `portal-target`（`/app/target`），不加 `# syntax=docker/dockerfile:1`（避免国内拉取前端镜像超时）。改代码重编时保留 `touch src/main.rs` 强制更新主 crate，同时直接复用全部已编译依赖 crate，产物拷出至 `/out/openmu-portal`。
+> - **并行 Thin LTO 默认加速**：默认 `CARGO_PROFILE_RELEASE_LTO=thin`、`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4`，避免每次小改动触发单线程 fat LTO 链接卡顿；如需极限体积可传入 `--build-arg CARGO_PROFILE_RELEASE_LTO=true --build-arg CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1`。
+> - **构建上下文瘦身**：`.dockerignore` 已忽略 `docs` 与 `README.md`。
+> - **维护要求**：首次构建用于填充缓存卷，从第二次拉代码重编起明显提速；平时**勿随意执行 `docker builder prune`**，否则会清空缓存卷。
 
 ### 备份 SQLite 数据
 
@@ -443,7 +449,7 @@ docker cp openmu-portal:/data/portal.db ./portal-backup-$(date +%Y%m%d).db
 ```text
 openmu-portal/
 ├── Cargo.toml / Cargo.lock
-├── Dockerfile                  # 多阶段构建（rust:1-bookworm → debian:bookworm-slim）
+├── Dockerfile                  # 多阶段构建（rust:1-bookworm → debian:bookworm-slim，BuildKit 缓存 + Thin LTO）
 ├── docker-compose.yml          # Portainer / Compose 模板
 ├── .env.example                # 环境变量示例
 ├── docs/superpowers/           # 架构升级设计文档与实现计划归档
@@ -514,7 +520,9 @@ cargo build --release
 - **国服权威资料站术语同步（[`mu.dvg.cn`](https://mu.dvg.cn/)，`cn-s20-20260802`）**：
   - 同步更新 `static/drops_data.json`（物品 **77**、怪物 **32**、远古套装 **38** 及宝箱/特殊掉落文本 **11** 处）、`static/server_settings.json`（`client_version: v1.0.13`、`updated_at: 2026-12-29`、`合成保护符咒`；保留 `currency.legacy_alias`）、`src/i18n_data.rs`（**97** 行）。
   - 修复多项历史对调与错位（如 `圣光权杖`/`弹奏权杖`、`碧影魔弓`/`神羽之弓`、`魔灵`/`风影`/`恒翼`/`霸王`/`神圣火焰`/`暴风毁灭`/`刀锋`、`霹雳回旋斩之石`/`雷霆裂闪之石`、`丛林召唤者的角`/`天魔菲尼斯的羽毛`、`巨齿兽`/`铁脊怪`、`丛林生命体`/`丛林残暴者`、`哈德的..贝加的` 全部 38 套远古套装、`召唤术师`、`羊皮卷`、`小霸王币`）。
-  - 对齐配套仓库：`mu-client-zh` **`v1.0.13`**（`5ef0fec`）、`OpenMU-YANG` `master` **`19291ee2`**（含 `C1 70 F3 70` v1 属性快照 `be7a9cac` 与全量双语默认公告）。
+  - **后台默认语言兜底（`b71ec0b`）**：`src/handlers.rs:2208` 后台编辑账号留空 `language_iso_code` 时默认回退从 `"en"` 改为 `"zh"`。
+  - **Docker 构建加速（`74e149d`）**：`Dockerfile` 引入 BuildKit 缓存挂载（`portal-cargo-reg` / `portal-cargo-git` / `portal-target`）与默认 Thin LTO（`CARGO_PROFILE_RELEASE_LTO=thin`、`CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4`），`.dockerignore` 补充忽略 `docs` 与 `README.md`。
+  - 对齐配套仓库：`mu-client-zh` **`v1.0.13`**（`5ef0fec`）、`OpenMU-YANG` `master` **`ba3d91cb`**（含 `C1 70 F3 70` v1 属性快照 `be7a9cac`/`0a528723`、全量双语默认公告、新建账号默认 `"zh"` 与任务击杀进度双语化 `0ca422a0` 及单次发布 Dockerfile 优化）。
 
 ---
 
