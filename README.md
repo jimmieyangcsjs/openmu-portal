@@ -515,7 +515,15 @@ cargo build --release
 
 ---
 
-## 最新同步记录（2026-12-29）
+## 最新同步记录（2026-12-30）
+
+- **全量国服 S6 官方汉化标准三端同步（对齐 `mu-client-zh v1.0.14`）**：
+  - 同步更新 `static/drops_data.json`（物品 **41**、套装部件 **11**、地图/特殊掉落文本 **12** 处）、`static/server_settings.json`（`client_version: v1.0.14`、`updated_at: 2026-12-30`、X 店商品 **40** 处 / 规格项 **51** 处、死亡保留组名称与 `changelog`）及 `src/i18n_data.rs`（物品映射与幸运套装共 **110** 处）。
+  - 核心变更：`13/45` `维持之印 → 贡献印章`、`15/24` `昏睡羊皮纸`、`15/28` `魔力强化法书`、`15/29` `闪电轰顶法书`、`15/33` `嗜血之龙羊皮纸`、`12/23` `致命圣印卷轴`、`13/64..65` `强化恶魔`/`强化天使`、幸运套装 `amis` `亚米斯的 → 亚米斯的传承`；修复 `src/i18n_data.rs` 历史对调/错位（`2/15↔2/18`、`4/22..24`、`12/7`、`12/12`、`12/32..34`、`14/66↔14/67`）及 `drops_data.json` `拉娜 Rena → 奇迹通宝 Rena`。
+  - 严格保留 `小霸王币`（`currency.legacy_alias`）、`13/62..63`（`治愈之印`/`神圣之印`）及 `14/15` Web 可读译名 `奇迹金币`；所有 Buff / 镶嵌数值保持与线上 `mudb` 一致。
+  - 对齐配套仓库：`mu-client-zh` **`v1.0.14`**（附 `localization/zh-CN/standard-zh-CN/` 全量工程标准）、`OpenMU-YANG` `master`。
+
+## 历史同步记录（2026-12-29）
 
 - **国服权威资料站术语同步（[`mu.dvg.cn`](https://mu.dvg.cn/)，`cn-s20-20260802`）**：
   - 同步更新 `static/drops_data.json`（物品 **77**、怪物 **32**、远古套装 **38** 及宝箱/特殊掉落文本 **11** 处）、`static/server_settings.json`（`client_version: v1.0.13`、`updated_at: 2026-12-29`、`合成保护符咒`；保留 `currency.legacy_alias`）、`src/i18n_data.rs`（**97** 行）。
