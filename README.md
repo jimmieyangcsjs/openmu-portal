@@ -378,12 +378,14 @@ flowchart LR
 ### 更新镜像（保留全部兑换码 / 公告 / 审计数据）
 
 ```bash
-cd /opt/openmu-portal
-# 国内服务器首次可配置只读拉取加速（切勿用代理 URL 执行 git push）
-# git remote set-url origin https://gh-proxy.com/https://github.com/jimmieyangcsjs/openmu-portal.git
-git pull origin main
-docker build -t openmu-portal-local:latest .
+# 门户拉取并重建镜像
+cd /opt/openmu-portal && git pull origin main && docker build -t openmu-portal-local:latest .
+
+# 服务端拉取并重建镜像（严格使用 /opt/mu/src 作为构建上下文；如有服务端改动一并执行）
+cd /opt/mu && git remote -v && git pull origin master && docker build -f /opt/mu/src/Startup/Dockerfile -t openmu-local:latest /opt/mu/src
 ```
+
+> 国内服务器首次拉取可按需配置只读加速地址（`git remote set-url origin https://gh-proxy.com/https://github.com/jimmieyangcsjs/openmu-portal.git`，切勿用代理 URL 执行 `git push`）。
 
 然后到 Portainer → **Stacks** → `openmu-portal` 点击 **Update the stack**（或进容器列表点 **Recreate**，**勿勾选 `Re-pull image`**）。
 
