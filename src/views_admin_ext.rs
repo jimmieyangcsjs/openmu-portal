@@ -88,7 +88,7 @@ pub fn render_bundle_builder_widget(
         <div class="field" style="margin-bottom:0">
           <label>统一货币</label>
           <select class="bb-coin-type">
-            <option value="GoblinPoints" selected>小霸王币（原哥布林币）</option>
+            <option value="GoblinPoints" selected>小霸王币</option>
           </select>
         </div>
         <div class="field" style="margin-bottom:0">

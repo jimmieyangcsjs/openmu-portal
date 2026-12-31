@@ -258,7 +258,7 @@ pub fn character_workbench_page(
         format_number(earnings.redeem_zen),
         earnings.redeem_items_count,
         if earnings.redeem_wc_c > 0 || earnings.redeem_wc_p > 0 {
-            format!("（旧W币 C +{} / P +{}）", format_number(earnings.redeem_wc_c), format_number(earnings.redeem_wc_p))
+            format!("（历史游戏点数 +{} / 促销点数 +{}）", format_number(earnings.redeem_wc_c), format_number(earnings.redeem_wc_p))
         } else {
             String::new()
         },

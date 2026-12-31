@@ -54,7 +54,7 @@
   }
 
   function isSkillCat(cat) {
-    return cat === "技能石/卷轴" || cat === "技能卷轴/羊皮卷";
+    return cat === "技能石/卷轴" || cat === "技能卷轴/羊皮纸" || cat === "技能卷轴/羊皮卷";
   }
 
   function isMiscCat(cat) {
@@ -413,7 +413,7 @@
           if ((show("jry") || onlyAnc) && (!onlyAnc || jry.some(function (i) { return DATA.items[i].anc; })))
             rows += '<span class="dlabel dl-jry">首饰/指环</span>' + renderTagList(jry, "jry", q, onlyAnc, false);
           if (show("skl"))
-            rows += '<span class="dlabel dl-skl">技能/羊皮卷</span>' + renderTagList(skl, "skl", q, false, false);
+            rows += '<span class="dlabel dl-skl">技能/羊皮纸</span>' + renderTagList(skl, "skl", q, false, false);
           if (show("ot"))
             rows += '<span class="dlabel dl-ot">药水/杂物</span>' + renderTagList(ot, "ot", q, false, false);
           if (show("jwl"))
@@ -798,7 +798,7 @@
         ["g380", "380级守护 (" + DATA.stats.g380 + ")"],
         ["jwl", "宝石 (" + DATA.stats.jewels + ")"],
         ["jry", "首饰/指环 (" + DATA.stats.jewelry + ")"],
-        ["wp", "武器"], ["ar", "防具"], ["sh", "盾牌"], ["skl", "技能/羊皮卷"]
+        ["wp", "武器"], ["ar", "防具"], ["sh", "盾牌"], ["skl", "技能/羊皮纸"]
       ];
       qpb.innerHTML = defs.map(function (d) {
         return '<button type="button" class="drops-qpill' + (curF === d[0] ? " active" : "") + '" data-q="' + d[0] + '">' + d[1] + "</button>";

@@ -352,7 +352,7 @@ pub fn settings_page_body(data: &Value, is_live: bool) -> String {
   </div>
 
   <div class="grid grid-5 drops-kpis" aria-label="核心设置概览">
-    <div class="stat-card"><div class="label">统一积分货币</div><div class="value gold">{cur_name}</div><div class="sub">W币 C/P 已停用</div></div>
+    <div class="stat-card"><div class="label">统一积分货币</div><div class="value gold">{cur_name}</div><div class="sub">游戏点数 / 促销点数已停用</div></div>
     <div class="stat-card"><div class="label">在线挂机赠币</div><div class="value green">{pt_points} / 时</div><div class="sub">仅真实在线发放</div></div>
     <div class="stat-card"><div class="label">X 店在售商品</div><div class="value">{total_pkgs} 款</div><div class="sub">共 {total_opts} 个规格档位</div></div>
     <div class="stat-card"><div class="label">宝箱卓越上限</div><div class="value drops-exc-txt">{exc_max} 条 ({exc_chance_pct}%)</div><div class="sub">平均 {exc_avg:.1} 条 / 7 个宝箱</div></div>
@@ -363,7 +363,7 @@ pub fn settings_page_body(data: &Value, is_live: bool) -> String {
     <section class="card gold" style="margin-bottom:0">
       <div class="card-head"><h2>{}<span>单币制经济与挂机规则</span></h2><span class="badge badge-gold">公益单币制</span></div>
       <ul class="drops-opt-list" style="gap:7px">
-        <li><strong>统一货币「{cur_name}」</strong>：全服商城与兑换码统一使用 <strong>{cur_name}</strong>（原哥布林点数/哥布林币），已停用并清空 W币C / W币P。</li>
+        <li><strong>统一货币「{cur_name}」</strong>：全服商城与兑换码统一使用 <strong>{cur_name}</strong>，已停用并清空游戏点数 / 促销点数。</li>
         <li><strong>在线时长奖励</strong>：{pt_desc}。</li>
         <li><strong>倍率与等级上限</strong>：经验倍率 <strong>{exp_rate}×</strong> · 大师经验 <strong>{master_exp_rate}×</strong> · 最高等级 <strong>Lv.{max_lv}</strong> · 大师 <strong>{max_mlv}</strong> · 每账号最多 <strong>{max_chars}</strong> 个角色。</li>
         <li><strong>洗点与限时规范</strong>：X 店已下架全部洗点果实（请前往<a href="/account">个人中心</a>使用免费零误差守恒洗点）；限时装备/宠物/饰品统一为 <strong>30 天</strong>单规格。</li>

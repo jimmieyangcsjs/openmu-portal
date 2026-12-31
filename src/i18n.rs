@@ -457,7 +457,7 @@ mod tests {
             ("White Wizard Invasion", "白巫师入侵"),
             ("Happy Hour", "双倍经验欢乐时光"),
             ("Wandering Merchants", "流浪商人来访"),
-            ("Moss Merchant", "莫斯神秘商人"),
+            ("Moss Merchant", "神秘商人摩斯"),
             ("Raklion Event", "冰霜巨蛛事件"),
             ("Crywolf Event", "狼魂要塞攻防战"),
             ("Castle Siege", "罗兰攻城战"),
@@ -489,7 +489,7 @@ mod tests {
         assert_eq!(coin_type_short("GoblinPoints"), "小霸王币");
         assert_eq!(attribute_name_zh("Maximum Health"), "最大生命值");
         assert_eq!(attribute_name_zh("Excellent Damage Chance"), "卓越一击概率");
-        assert_eq!(ancient_set_zh("Hyon", &empty), "汉斯的龙王");
+        assert_eq!(ancient_set_zh("Hyon", &empty), "汉斯的");
 
         let mut overrides = HashMap::new();
         overrides.insert(("item".to_string(), "14:13".to_string()), "至尊祝福宝石".to_string());

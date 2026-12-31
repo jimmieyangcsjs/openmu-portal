@@ -84,7 +84,7 @@ pub fn drops_page_body() -> String {
         <option value="弓箭手">弓箭手</option>
         <option value="魔剑士">魔剑士</option>
         <option value="圣导师">圣导师</option>
-        <option value="召唤术士">召唤术士</option>
+        <option value="召唤术师">召唤术师</option>
         <option value="格斗家">格斗家</option>
       </select>
       <button type="button" class="btn btn-sm" id="drops-expand-all">展开全部</button>
@@ -100,7 +100,7 @@ pub fn drops_page_body() -> String {
       <button type="button" class="dchip dc-jry" data-f="jry"><span class="dot"></span>首饰/指环</button>
       <button type="button" class="dchip dc-sck" data-f="sck"><span class="dot"></span>镶宝装备</button>
       <button type="button" class="dchip dc-g380" data-f="g380"><span class="dot"></span>380级守护</button>
-      <button type="button" class="dchip dc-skl" data-f="skl"><span class="dot"></span>技能/羊皮卷</button>
+      <button type="button" class="dchip dc-skl" data-f="skl"><span class="dot"></span>技能/羊皮纸</button>
       <button type="button" class="dchip dc-wp" data-f="wp"><span class="dot"></span>武器</button>
       <button type="button" class="dchip dc-ar" data-f="ar"><span class="dot"></span>防具</button>
       <button type="button" class="dchip dc-sh" data-f="sh"><span class="dot"></span>盾牌</button>
